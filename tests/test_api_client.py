@@ -130,11 +130,17 @@ class TestPutMethods:
     def test_set_climate_schedule_payload(self):
         api = _make_api()
         self._setup_put(api)
+        api.get_dashboard_cached = MagicMock(return_value={})
 
         rules = [{"days": "mon,fri", "start_time": "07:00"}]
         result = api.set_climate_schedule("VIN123", rules)
 
         assert result == "cmd-abc-123"
+        body = api.session.request.call_args.kwargs["json"]
+        assert body["acTimerSettings"][0] == {
+            "acDayOfWeek": "mon,fri", "acTimerCommand": "timer",
+            "acTimerOption": {"acStartTime1": "0700"},
+        }
 
     def test_put_methods_use_request_for_401_retry(self):
         """PUT methods go through _request() and get automatic 401 retry."""

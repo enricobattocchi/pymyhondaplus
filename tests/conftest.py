@@ -59,7 +59,7 @@ def dashboard_ev():
             "homeAway": "AWAY",
             "chargeLimitHome": "80",
             "chargeLimitAway": "90",
-            "acTempVal": "04",
+            "acTempVal": "normal",
             "acDurationSetting": "30",
             "acDefAutoSetting": "def auto on",
             "chargeProhibitionTimerSettings": [
@@ -85,7 +85,7 @@ def dashboard_ev():
             "acTimerSettings": [
                 {
                     "acDayOfWeek": "mon,tue,fri",
-                    "acTimerCommand": "timer",
+                    "acTimerCommand": "ON",
                     "acTimerOption": {"acStartTime1": "0700"},
                 },
                 {

@@ -53,15 +53,21 @@ def _safe_float(value, default: float = 0.0) -> float:
 
 
 def _check_temperature_value(temperature: float) -> None:
-    """Raise ValueError unless temperature is a finite number above zero."""
+    """Raise ValueError unless temperature is a finite number."""
     if (
         isinstance(temperature, bool)
         or not isinstance(temperature, (int, float))
         or not math.isfinite(temperature)
     ):
         raise ValueError("temperature must be a number")
-    if temperature <= 0:
-        raise ValueError("temperature must be above zero")
+
+
+def _safe_optional_float(value) -> float | None:
+    """Return value as a finite float, or None when it's missing or non-numeric."""
+    if isinstance(value, bool):
+        return None
+    number = _safe_float(value, math.nan)
+    return number if math.isfinite(number) else None
 
 
 def _safe_positive_float(value) -> float | None:
@@ -108,25 +114,77 @@ def _dms_to_decimal(dms: str) -> float:
         return 0.0
 
 
-_CLIMATE_TEMP_MAP = {
-    "05": "cooler", "04": "normal", "03": "hotter",
-    "cool": "cooler", "normal": "normal", "warm": "hotter",
-    "cooler": "cooler", "hotter": "hotter",
-}
+# Climate values the dashboard reports, read the way the My Honda+ app reads
+# them: an exact lookup, so any other value means "not reported".
+_CLIMATE_PRESETS = {"cool": "cooler", "normal": "normal", "warm": "hotter"}
+_CLIMATE_PRESET_CODES = {"cooler": "05", "normal": "04", "hotter": "03"}
+# -1 stands for "not specified", as in the app.
+_CLIMATE_DURATIONS = {"10": 10, "20": 20, "30": 30, "not specified": -1}
+_CLIMATE_TOTAL_TIMES = {"not specified": -1, "10": 10, "20": 20}
+_CLIMATE_EXTENSION_STATES = ("enabled", "disabled", "unsupported")
+# Seconds a successful start or stop overrides the reported running state on
+# vehicles with the remote_engine capability.
+_CLIMATE_FLAG_SECONDS = {"climateStart": 20, "climateStop": 30}
+# Day numbers the app uses for climate schedules, Sunday first.
+_SCHEDULE_DAYS = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+_SCHEDULE_MIN_GAP_MINUTES = 40
 
 
-def _normalize_climate_temp(raw: str) -> str:
-    """Normalize acTempVal to the canonical cooler/normal/hotter/unknown set.
+def _lookup_key(value) -> str | None:
+    """Return value as an object key the way JavaScript converts it, or None."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
 
-    Vehicles with numeric climate control report a step code in acTempVal, so
-    any value outside the known labels maps to "unknown". EVStatus exposes
-    their setpoint in degrees as climate_target_temp.
+
+def _js_truthy(value) -> bool:
+    """Return whether value is truthy in JavaScript terms."""
+    if value is None or value == "":
+        return False
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0 and not math.isnan(value)
+    return bool(value)
+
+
+def _normalize_climate_temp(raw) -> str:
+    """Return the climate preset (cooler, normal, hotter) or "unknown".
+
+    Only "cool", "normal" and "warm" are presets. Vehicles with numeric
+    climate control report a step code in acTempVal, so they get "unknown";
+    EVStatus exposes their setpoint in degrees as climate_target_temp.
     """
-    try:
-        return _CLIMATE_TEMP_MAP.get(raw, "unknown")
-    except TypeError:
-        # A malformed API value may be unhashable (for example, a list).
-        return "unknown"
+    return _CLIMATE_PRESETS.get(_lookup_key(raw) or "", "unknown")
+
+
+def _parse_climate_duration(raw) -> int | None:
+    """Return 10, 20, 30, -1 for "not specified", or None when there's none."""
+    return _CLIMATE_DURATIONS.get(_lookup_key(raw) or "")
+
+
+def _parse_climate_total_time(raw) -> int | None:
+    """Return 10, 20, -1 for "not specified", or None for anything else."""
+    if not isinstance(raw, str):
+        return None
+    return _CLIMATE_TOTAL_TIMES.get(raw.lower())
+
+
+def _js_parse_int(text: str) -> int | None:
+    """Parse a leading integer like JavaScript's parseInt, or return None."""
+    text = text.lstrip()
+    sign = 1
+    if text[:1] in ("+", "-"):
+        sign = -1 if text[0] == "-" else 1
+        text = text[1:]
+    digits = ""
+    for ch in text:
+        if ch not in "0123456789":
+            break
+        digits += ch
+    return sign * int(digits) if digits else None
 
 
 # Raw API chargeStatus values -> canonical enum values exposed on EVStatus.
@@ -229,6 +287,9 @@ class AuthTokens:
     personal_id: str = ""
     user_id: str = ""
     vehicles: list = field(default_factory=list)  # list[Vehicle]
+    # Per-VIN climate state kept between sessions, as the app keeps it:
+    # {"last_temperature": float, "flags": {"climateStart": ts, "climateStop": ts}}
+    climate: dict = field(default_factory=dict)
 
     @property
     def default_vin(self) -> str:
@@ -265,6 +326,8 @@ class AuthTokens:
                 v.to_dict() if isinstance(v, Vehicle) else v
                 for v in self.vehicles
             ]
+        if self.climate:
+            data["climate"] = json.loads(json.dumps(self.climate))
         return data
 
     @classmethod
@@ -276,6 +339,8 @@ class AuthTokens:
                 Vehicle.from_dict(v) if isinstance(v, dict) else v
                 for v in fields["vehicles"]
             ]
+        if not isinstance(fields.get("climate", {}), dict):
+            fields["climate"] = {}
         return cls(**fields)
 
 
@@ -610,27 +675,53 @@ class UIConfiguration:
     climate_temp_step: float | None = None
     climate_temp_default: float | None = None
 
-    def validate_climate_temperature(self, temperature: float) -> None:
-        """Raise ValueError if temperature doesn't fit the reported range and step.
+    def climate_temperature_values(self) -> list[float]:
+        """Return the temperatures the app offers for this vehicle.
 
-        Limits that the vehicle doesn't report aren't checked.
+        The list starts at the minimum and adds the step while the value
+        doesn't exceed the maximum, so the maximum is included only if the
+        steps reach it. A limit the vehicle doesn't report counts as 0, and a
+        step of 0 gives only the minimum.
         """
+        low = self.climate_temp_min or 0.0
+        high = self.climate_temp_max or 0.0
+        step = self.climate_temp_step or 0.0
+        if step == 0:
+            return [low]
+        values = []
+        value = low
+        while value <= high:
+            values.append(value)
+            value += step
+        return values
+
+    def climate_temperature_limit(self, temperature: float) -> str | None:
+        """Return "low" or "high" where the app shows "Lo" or "Hi" instead of a value.
+
+        The app labels a temperature at or below the minimum "Lo", and one at
+        or above the maximum "Hi". A limit the vehicle doesn't report, or
+        reports as 0, isn't checked; the minimum is checked first.
+        """
+        if self.climate_temp_min and temperature <= self.climate_temp_min:
+            return "low"
+        if self.climate_temp_max and temperature >= self.climate_temp_max:
+            return "high"
+        return None
+
+    def validate_climate_temperature(self, temperature: float) -> None:
+        """Raise ValueError unless temperature is one of climate_temperature_values()."""
         _check_temperature_value(temperature)
-        low = self.climate_temp_min
-        high = self.climate_temp_max
-        step = self.climate_temp_step
-        if low is not None and temperature < low:
-            if high is not None:
-                raise ValueError(f"temperature must be between {low} and {high}")
-            raise ValueError(f"temperature must be at least {low}")
-        if high is not None and temperature > high:
-            if low is not None:
-                raise ValueError(f"temperature must be between {low} and {high}")
-            raise ValueError(f"temperature must be at most {high}")
-        if low is not None and step is not None:
-            steps = (temperature - low) / step
-            if abs(steps - round(steps)) > 1e-6:
-                raise ValueError(f"temperature must be {low} plus a multiple of {step}")
+        values = self.climate_temperature_values()
+        # Repeated float additions drift for steps such as 0.1, so allow a
+        # rounding error instead of comparing exactly.
+        if not any(abs(temperature - value) < 1e-9 for value in values):
+            low = self.climate_temp_min or 0.0
+            high = self.climate_temp_max or 0.0
+            step = self.climate_temp_step or 0.0
+            raise ValueError(
+                f"temperature must be {low} plus a multiple of {step}, "
+                f"up to {high}"
+            )
 
     @classmethod
     def from_api(cls, cfg: dict) -> "UIConfiguration":
@@ -1014,6 +1105,12 @@ class HondaAPI:
         self.session.headers.update(DEFAULT_HEADERS)
         self._lock = threading.Lock()
         self._climate_config_refreshed: set[str] = set()
+        # Climate commands waiting for their result:
+        # command ID -> (VIN, "start" | "stop" | "extend", time sent, duration setting).
+        self._climate_pending: dict[str, tuple[str, str, float, int | None]] = {}
+        # Running state and remaining time set by the last successful climate
+        # command, kept until the next dashboard read: VIN -> (running, minutes).
+        self._climate_local: dict[str, tuple[bool, int]] = {}
         self.request_timeout = request_timeout
         retry = Retry(
             total=None,
@@ -1273,7 +1370,87 @@ class HondaAPI:
         )
         if resp.status_code != 200:
             raise _response_error(resp)
-        return resp.json()
+        data = resp.json()
+        # A new read replaces the state set after the last climate command.
+        self._climate_local.pop(vin, None)
+        return data
+
+    def get_ev_status(self, vin: str, dashboard: dict) -> "EVStatus":
+        """Parse a dashboard response for vin, with the app's climate corrections.
+
+        Like :func:`parse_ev_status`, and then, as the My Honda+ app does:
+
+        - On vehicles with the ``remote_engine`` capability, climate counts as
+          running for 20 seconds after a successful start, and as stopped for
+          30 seconds after a successful stop, counted from when the command
+          was sent.
+        - After a successful start, extension or stop, ``climate_active`` and
+          ``climate_remaining_time`` reflect that command until the next
+          dashboard read (:meth:`get_dashboard_cached` or
+          :meth:`get_dashboard`).
+        """
+        ev = parse_ev_status(dashboard)
+        vehicle = self._stored_vehicle(vin)
+        if vehicle is not None and vehicle.capabilities.remote_engine:
+            if self._climate_flag_active(vin, "climateStart"):
+                ev.climate_active = True
+            elif self._climate_flag_active(vin, "climateStop"):
+                ev.climate_active = False
+        local = self._climate_local.get(vin)
+        if local is not None:
+            ev.climate_active, ev.climate_remaining_time = local
+        return ev
+
+    def _climate_state(self, vin: str) -> dict:
+        """Return the stored climate state for vin (empty when there's none)."""
+        state = self.tokens.climate.get(vin)
+        return state if isinstance(state, dict) else {}
+
+    def _update_climate_state(self, vin: str, key: str, value) -> None:
+        """Store one climate state value for vin and save the tokens."""
+        with self._lock:
+            state = dict(self._climate_state(vin))
+            if isinstance(value, dict):
+                merged = state.get(key)
+                value = {**(merged if isinstance(merged, dict) else {}), **value}
+            state[key] = value
+            self.tokens.climate[vin] = state
+            self._save_tokens()
+
+    def _climate_flag_active(self, vin: str, key: str) -> bool:
+        flags = self._climate_state(vin).get("flags")
+        timestamp = flags.get(key) if isinstance(flags, dict) else None
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool) or not timestamp:
+            return False
+        # Whole seconds, like the app's moment().diff(timestamp, "seconds").
+        return int(time.time() - timestamp) <= _CLIMATE_FLAG_SECONDS[key]
+
+    def _track_climate_command(self, command_id: str, vin: str, kind: str,
+                               sent_at: float, duration: int | None = None) -> None:
+        if command_id:
+            self._climate_pending[command_id] = (vin, kind, sent_at, duration)
+
+    def _climate_command_finished(self, command_id: str, result: "CommandResult") -> None:
+        """Apply what the app does after a climate command succeeds."""
+        pending = self._climate_pending.pop(command_id, None)
+        if pending is None or not result.success:
+            return
+        vin, kind, sent_at, duration = pending
+        vehicle = self._stored_vehicle(vin)
+        if kind in ("start", "stop") and vehicle is not None and vehicle.capabilities.remote_engine:
+            key = "climateStart" if kind == "start" else "climateStop"
+            self._update_climate_state(vin, "flags", {key: sent_at})
+        if kind == "extend":
+            # The app asks the car for fresh data after an extension. A
+            # failure here doesn't undo the extension.
+            try:
+                self.wait_for_command(self.refresh_dashboard(vin))
+            except Exception:  # noqa: BLE001 - the app ignores any failure here
+                logger.warning("Dashboard refresh after climate extension failed", exc_info=True)
+        if kind == "stop":
+            self._climate_local[vin] = (False, 0)
+        else:
+            self._climate_local[vin] = (True, duration or 10)
 
     def refresh_dashboard(self, vin: str) -> str:
         """Request fresh dashboard data from the car (wakes the TCU).
@@ -1295,7 +1472,10 @@ class HondaAPI:
         resp = self._request(
             "GET", f"/euw/tsp/async-command-status?id={command_id}",
         )
-        return CommandResult.from_poll(resp.status_code, resp.json())
+        result = CommandResult.from_poll(resp.status_code, resp.json())
+        if result.complete and command_id in self._climate_pending:
+            self._climate_command_finished(command_id, result)
+        return result
 
     def wait_for_command(self, command_id: str,
                          timeout: int = 90,
@@ -1385,56 +1565,216 @@ class HondaAPI:
         self._check_capability(vin, "remote_lock")
         return self._remote_command("remote-lock", vin, command="doorUnlock")
 
-    def set_climate_settings(self, vin: str, temp: str = "normal",
-                             duration: int = 30, defrost: bool = True) -> str:
-        """Configure climate control settings (temperature, duration, defrost)."""
-        self._check_capability(vin, "remote_climate")
-        temp_map = {"cooler": "05", "normal": "04", "hotter": "03"}
-        if temp not in temp_map:
-            raise ValueError(f"temp must be one of {list(temp_map.keys())}")
-        if duration not in (10, 20, 30):
-            raise ValueError("duration must be 10, 20, or 30")
+    def _climate_default_temperature(self, vin: str) -> float:
+        """Return the vehicle's default climate temperature, or 0 without one."""
+        config = self._climate_ui_config(vin)
+        default = None if config is None else config.climate_temp_default
+        return 0 if default is None else default
 
-        return self._remote_command(
-            "remote-climate-settings", vin,
-            acDefSetting="autoOn" if defrost else "autoOff",
-            acTempVal=temp_map[temp],
-            acDurationSetting=str(duration),
-            temperature=0,
-            temperatureMode="simple",
+    def set_climate_settings(self, vin: str, temp: str | None = None,
+                             duration: int | None = None,
+                             defrost: bool | None = None,
+                             temperature: float | None = None) -> str:
+        """Change the saved climate settings, as the app's climate settings screen does.
+
+        The settings start from the dashboard; an argument left as None keeps
+        the reported value. Like the app, the request carries the whole set
+        of settings, and nothing is sent when it wouldn't be.
+
+        Args:
+            vin: Vehicle identification number.
+            temp: Preset ("cooler", "normal" or "hotter"), on vehicles without
+                the ``specific_temperature`` capability.
+            duration: 10, 20 or 30 minutes.
+            defrost: Whether auto defrost is on.
+            temperature: Target temperature in degrees Celsius, on vehicles
+                with the ``specific_temperature`` capability. It must be one
+                of ``UIConfiguration.climate_temperature_values()``.
+
+        Returns:
+            The async command ID, or "" when nothing is sent: the settings
+            match the dashboard, the dashboard reports no duration and none is
+            given, or the vehicle isn't one of the account's vehicles.
+
+        Raises:
+            ValueError: An argument is invalid, or the app wouldn't allow the
+                change: it needs ``remote_climate`` with climate stopped and
+                the settings button shown, or ``climate_schedule``.
+        """
+        if temp is not None and temp not in _CLIMATE_PRESET_CODES:
+            raise ValueError(f"temp must be one of {list(_CLIMATE_PRESET_CODES)}")
+        if duration is not None and (isinstance(duration, bool) or duration not in (10, 20, 30)):
+            raise ValueError("duration must be 10, 20, or 30")
+        if defrost is not None and not isinstance(defrost, bool):
+            raise ValueError("defrost must be True or False")
+        vehicle = self._stored_vehicle(vin)
+        if vehicle is None:
+            return ""
+        caps = vehicle.capabilities
+        if not caps.remote_climate and not caps.climate_schedule:
+            raise ValueError(
+                f"Vehicle {vin} does not support remote_climate or climate_schedule"
+            )
+        specific = caps.specific_temperature
+        if temperature is not None and not specific:
+            raise ValueError(f"Vehicle {vin} does not support specific_temperature")
+        if temp is not None and specific:
+            raise ValueError(
+                f"Vehicle {vin} uses specific_temperature: set temperature instead of temp"
+            )
+        if temperature is not None:
+            self._check_climate_temperature(vin, temperature)
+
+        dashboard = self.get_dashboard_cached(vin)
+        running = self.get_ev_status(vin, dashboard).climate_active is True
+        if not (
+            (caps.remote_climate and not running and not vehicle.ui_config.hide_climate_settings)
+            or caps.climate_schedule
+        ):
+            raise ValueError(
+                f"Vehicle {vin} doesn't allow climate settings changes now: they need "
+                "remote_climate with climate stopped and the settings button shown, "
+                "or climate_schedule"
+            )
+
+        raw_ev = dashboard.get("evStatus")
+        ev = raw_ev if isinstance(raw_ev, dict) else {}
+        reported_preset = _CLIMATE_PRESETS.get(_lookup_key(ev.get("acTempVal")) or "")
+        reported_duration = _parse_climate_duration(ev.get("acDurationSetting"))
+        reported_defrost = _parse_auto_defrost(ev.get("acDefAutoSetting"))
+        reported_temperature = ev.get("acTempCelsiusVal")
+        initial_temperature = (
+            reported_temperature if _js_truthy(reported_temperature)
+            else self._climate_default_temperature(vin)
         )
 
+        new_preset = reported_preset if temp is None else temp
+        new_duration = reported_duration if duration is None else duration
+        new_defrost = (reported_defrost is True) if defrost is None else defrost
+        new_temperature = initial_temperature if temperature is None else temperature
+
+        # A value the dashboard doesn't report counts as changed, as in the app.
+        changed = (
+            reported_preset is None
+            or reported_duration is None
+            or reported_defrost is None
+            or new_preset != reported_preset
+            or new_duration != reported_duration
+            or new_defrost != reported_defrost
+            or new_temperature != initial_temperature
+        )
+        if not changed or new_duration is None:
+            return ""
+
+        body: dict = {"acDefSetting": "autoOn" if new_defrost else "autoOff"}
+        if new_preset is not None:
+            body["acTempVal"] = _CLIMATE_PRESET_CODES[new_preset]
+        if new_duration != -1:
+            body["acDurationSetting"] = str(new_duration)
+        body["temperature"] = new_temperature
+        body["temperatureMode"] = "specific" if specific else "simple"
+        return self._remote_command("remote-climate-settings", vin, **body)
+
     def remote_climate_start(self, vin: str, temperature: float | None = None,
-                             defrost: bool = True) -> str:
+                             defrost: bool | None = None) -> str:
         """Start climate control.
+
+        Without arguments the request carries what the app's climate button
+        sends: the auto defrost setting and the target temperature from the
+        dashboard (or the vehicle's default when none is reported). On
+        vehicles with the ``remote_engine`` capability whose climate can't be
+        extended more than once, the temperature is instead the last one sent
+        in a start, and none at all before the first.
 
         Args:
             vin: Vehicle identification number.
             temperature: Target temperature in degrees Celsius, for vehicles
-                with the ``specific_temperature`` capability. Omit it on other
-                vehicles, which use their previously configured settings.
-            defrost: Whether to enable auto defrost.
+                with the ``specific_temperature`` capability. It must be one
+                of ``UIConfiguration.climate_temperature_values()``.
+            defrost: Whether to enable auto defrost; None uses the setting
+                the dashboard reports.
 
         Raises:
-            ValueError: The vehicle lacks a required capability, or temperature
-                falls outside the range in ``Vehicle.ui_config``.
+            ValueError: The vehicle lacks a required capability, or an
+                argument is invalid.
         """
         self._check_capability(vin, "remote_climate")
+        if defrost is not None and not isinstance(defrost, bool):
+            raise ValueError("defrost must be True or False")
         if temperature is not None:
             self._check_capability(vin, "specific_temperature")
             self._check_climate_temperature(vin, temperature)
-        return self._remote_command(
-            "remote-climate", vin,
-            command="start",
-            temperatureMode="specific",
-            temperature=0 if temperature is None else temperature,
-            autoDefrosterSetting="autoOn" if defrost else "autoOff",
-        )
+
+        dashboard = self.get_dashboard_cached(vin)
+        raw_ev = dashboard.get("evStatus")
+        ev = raw_ev if isinstance(raw_ev, dict) else {}
+        raw_control = dashboard.get("climateControl")
+        control = raw_control if isinstance(raw_control, dict) else {}
+        if defrost is None:
+            defrost = _parse_auto_defrost(ev.get("acDefAutoSetting")) is True
+
+        vehicle = self._stored_vehicle(vin)
+        remote_engine = vehicle is not None and vehicle.capabilities.remote_engine
+        if temperature is None:
+            if remote_engine and control.get("canBeExtendedMultipleTimes") is not True:
+                temperature = self._climate_state(vin).get("last_temperature")
+            else:
+                temperature = ev.get("acTempCelsiusVal")
+                if temperature is None:
+                    temperature = self._climate_default_temperature(vin)
+        if remote_engine and temperature is not None:
+            # The app records it before sending, whatever the result.
+            self._update_climate_state(vin, "last_temperature", temperature)
+
+        body: dict = {"command": "start", "temperatureMode": "specific"}
+        if temperature is not None:
+            body["temperature"] = temperature
+        body["autoDefrosterSetting"] = "autoOn" if defrost else "autoOff"
+        sent_at = time.time()
+        command_id = self._remote_command("remote-climate", vin, **body)
+        self._track_climate_command(command_id, vin, "start", sent_at,
+                                    _parse_climate_duration(ev.get("acDurationSetting")))
+        return command_id
 
     def remote_climate_stop(self, vin: str) -> str:
         """Stop climate control."""
         self._check_capability(vin, "remote_climate")
-        return self._remote_command("remote-climate", vin, command="stop")
+        sent_at = time.time()
+        command_id = self._remote_command("remote-climate", vin, command="stop")
+        self._track_climate_command(command_id, vin, "stop", sent_at)
+        return command_id
+
+    def remote_climate_extend(self, vin: str, minutes: int) -> str:
+        """Extend running climate control by 10 or 20 minutes.
+
+        The extension must be available as the app shows it: climate is
+        running, and ``EVStatus.climate_extension_usable(minutes)`` is true
+        for the dashboard (see :meth:`get_ev_status`).
+
+        Raises:
+            ValueError: The vehicle lacks ``remote_climate``, minutes isn't
+                10 or 20, or the extension isn't available.
+        """
+        self._check_capability(vin, "remote_climate")
+        if isinstance(minutes, bool) or minutes not in (10, 20):
+            raise ValueError("minutes must be 10 or 20")
+        dashboard = self.get_dashboard_cached(vin)
+        status = self.get_ev_status(vin, dashboard)
+        if status.climate_active is not True:
+            raise ValueError("Climate isn't running")
+        if not status.climate_extension_offered(minutes):
+            raise ValueError(f"The vehicle doesn't offer a {minutes}-minute extension")
+        if not status.climate_extension_usable(minutes):
+            raise ValueError(f"The {minutes}-minute extension can't be used now")
+        sent_at = time.time()
+        command_id = self._remote_command(
+            "remote-climate", vin, command="temporarySetting", extend=str(minutes),
+        )
+        raw_ev = dashboard.get("evStatus")
+        ev = raw_ev if isinstance(raw_ev, dict) else {}
+        self._track_climate_command(command_id, vin, "extend", sent_at,
+                                    _parse_climate_duration(ev.get("acDurationSetting")))
+        return command_id
 
     def remote_horn_lights(self, vin: str) -> str:
         """Activate horn and lights."""
@@ -1541,7 +1881,8 @@ class HondaAPI:
             fresh: If True, request fresh data from car (wakes TCU).
 
         Returns:
-            List of up to 7 schedule slots, each with keys:
+            List of at least 7 schedule slots (see :func:`parse_climate_schedule`),
+            each with keys:
             - enabled: bool
             - days: list of day abbreviations
             - start_time: "HH:MM"
@@ -1550,39 +1891,58 @@ class HondaAPI:
         return parse_climate_schedule(dashboard)
 
     def set_climate_schedule(self, vin: str, rules: list[dict]) -> str:
-        """Set climate schedule (up to 7 slots).
+        """Change the climate schedule, as the app's schedule screen does.
+
+        The schedule starts from the entries the dashboard reports (see
+        :func:`parse_climate_schedule`); ``rules[i]`` changes entry ``i``, and
+        entries without a rule stay as they are. The request carries every
+        entry, inactive ones with their days and time.
 
         Args:
             vin: Vehicle VIN
-            rules: List of up to 7 dicts, each with:
-                - days: comma-separated day string or list
+            rules: Up to one dict per entry, each with any of:
+                - enabled: bool (True when only days or start_time is given)
+                - days: list or comma-separated string of mon..sun
                 - start_time: "HH:MM" or "HHMM"
-                Pass an empty list or rules with enabled=False to clear.
+                An empty dict leaves the entry unchanged.
 
         Returns:
-            Async command ID for polling.
+            Async command ID for polling, or "" when the schedule doesn't change.
+
+        Raises:
+            ValueError: A rule is invalid, an enabled entry has no days, or a
+                changed enabled entry starts less than 40 minutes from another
+                enabled entry.
         """
         self._check_capability(vin, "climate_schedule")
-        settings = []
-        for i in range(7):
-            if i < len(rules) and rules[i].get("enabled", True):
-                r = rules[i]
-                days = r.get("days", "")
-                if isinstance(days, list):
-                    days = ",".join(days)
-                start = r.get("start_time", "0000").replace(":", "")
-                settings.append({
-                    "acDayOfWeek": days,
-                    "acTimerCommand": "timer",
-                    "acTimerOption": {"acStartTime1": start},
-                })
-            else:
-                settings.append({
-                    "acDayOfWeek": "",
-                    "acTimerCommand": "off",
-                    "acTimerOption": {"acStartTime1": "0000"},
-                })
-
+        current = parse_climate_schedule(self.get_dashboard_cached(vin))
+        if len(rules) > len(current):
+            raise ValueError(f"At most {len(current)} climate schedule entries")
+        schedule = [dict(entry) for entry in current]
+        for index, rule in enumerate(rules):
+            schedule[index] = _apply_climate_schedule_rule(current[index], rule)
+        if schedule == current:
+            return ""
+        for index, entry in enumerate(schedule):
+            if entry["enabled"] and not entry["days"]:
+                raise ValueError(f"Climate schedule entry {index + 1} is enabled but has no days")
+        for index, entry in enumerate(schedule):
+            if entry == current[index] or not entry["enabled"]:
+                continue
+            for other_index, other in enumerate(schedule):
+                if other_index != index and other["enabled"] and _climate_entries_too_close(entry, other):
+                    raise ValueError(
+                        f"Climate schedule entries {index + 1} and {other_index + 1} start "
+                        f"less than {_SCHEDULE_MIN_GAP_MINUTES} minutes apart"
+                    )
+        settings = [
+            {
+                "acDayOfWeek": ",".join(entry["days"]),
+                "acTimerCommand": "timer" if entry["enabled"] else "off",
+                "acTimerOption": {"acStartTime1": entry["start_time"].replace(":", "")},
+            }
+            for entry in schedule
+        ]
         return self._async_put_command(
             "/tsp/remote-climate-schedule",
             {"vin": vin, "acTimerSettings": settings},
@@ -1805,9 +2165,9 @@ class EVStatus:
     home_away: str = "unknown"
     charge_limit_home: int = 0
     charge_limit_away: int = 0
-    climate_active: bool = False
+    climate_active: bool | None = False
     cabin_temp: int | None = None
-    interior_temp: int | None = None
+    interior_temp: float | None = None
     odometer: int = 0
     latitude: float = 0.0
     longitude: float = 0.0
@@ -1826,12 +2186,48 @@ class EVStatus:
     warning_lamps: list = field(default_factory=list)
     speed: float = 0.0
     climate_temp: str = "unknown"
-    climate_duration: int = 0
+    climate_duration: int | None = 0
     climate_defrost: bool | None = None
     has_fuel: bool = False
     fuel_level: int = 0
     fuel_range: int = 0
     climate_target_temp: float | None = None
+    climate_remaining_time: int | None = None
+    climate_can_be_enabled: bool | None = None
+    climate_total_time: int | None = None
+    climate_max_extension_time: int = 0
+    climate_current_extension_time: int = 0
+    climate_can_be_extended_multiple_times: bool | None = None
+    climate_extension_options: list = field(default_factory=list)
+
+    def climate_extension_state(self, minutes: int) -> str:
+        """Return "enabled", "disabled" or "unsupported" for a climate extension.
+
+        Like the app, only the first entry of climate_extension_options whose
+        extensionTimeInMinutes is that number counts; an unknown or missing
+        state is "unsupported".
+        """
+        for option in self.climate_extension_options:
+            value = option.get("extensionTimeInMinutes")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if value == minutes:
+                state = option.get("state")
+                return state if state in _CLIMATE_EXTENSION_STATES else "unsupported"
+        return "unsupported"
+
+    def climate_extension_offered(self, minutes: int) -> bool:
+        """Return whether the app would show the extension of this many minutes."""
+        return self.climate_extension_state(minutes) in ("enabled", "disabled")
+
+    def climate_extension_usable(self, minutes: int) -> bool:
+        """Return whether the app would let you use the extension of this many minutes."""
+        if self.climate_extension_state(minutes) != "enabled":
+            return False
+        return not (
+            self.climate_current_extension_time > 0
+            and self.climate_can_be_extended_multiple_times is False
+        )
 
     def __getitem__(self, key: str):
         try:
@@ -1847,15 +2243,17 @@ class EVStatus:
 
 
 def _parse_auto_defrost(value) -> bool | None:
-    """Return whether auto defrost is on, or None for a missing or unrecognized value."""
-    if not isinstance(value, str):
-        return None
-    value = value.strip().lower()
-    if value.startswith("def auto on"):
+    """Return whether auto defrost is on, or None for any value but the two known ones."""
+    if value == "def auto on":
         return True
-    if value.startswith("def auto off"):
+    if value == "def auto off":
         return False
     return None
+
+
+def _optional_bool(value) -> bool | None:
+    """Return value if it's a bool, otherwise None."""
+    return value if isinstance(value, bool) else None
 
 
 def parse_ev_status(dashboard: dict) -> EVStatus:
@@ -1906,6 +2304,16 @@ def parse_ev_status(dashboard: dict) -> EVStatus:
     if total_range == -1:
         total_range = drive_range
 
+    raw_control = dashboard.get("climateControl")
+    climate_control = raw_control if isinstance(raw_control, dict) else {}
+    raw_status = climate_control.get("status")
+    climate_status = raw_status if isinstance(raw_status, dict) else {}
+    raw_options = climate_control.get("extensionOptions")
+    extension_options = (
+        [o for o in raw_options if isinstance(o, dict)]
+        if isinstance(raw_options, list) else []
+    )
+
     return EVStatus(
         battery_level=_safe_int(ev.get("soc", 0)),
         range_climate_on=_safe_int(ev.get("evRange", 0)),
@@ -1921,9 +2329,9 @@ def parse_ev_status(dashboard: dict) -> EVStatus:
             else "unknown",
         charge_limit_home=_safe_int(ev.get("chargeLimitHome", 0)),
         charge_limit_away=_safe_int(ev.get("chargeLimitAway", 0)),
-        climate_active=dashboard.get("climateControl", {}).get("status", {}).get("isActive", False),
+        climate_active=_optional_bool(climate_status.get("isActive")),
         cabin_temp=_safe_optional_int(dashboard.get("temperature", {}).get("cabin", {}).get("value")),
-        interior_temp=_safe_optional_int(ev.get("intTemp")),
+        interior_temp=_safe_optional_float(ev.get("intTemp")),
         odometer=_safe_int(dashboard.get("odometer", {}).get("value", 0)),
         latitude=_dms_to_decimal(coord.get("latitude", "")),
         longitude=_dms_to_decimal(coord.get("longitude", "")),
@@ -1961,10 +2369,18 @@ def parse_ev_status(dashboard: dict) -> EVStatus:
             if msg.get("condition") == "ON"
         ],
         speed=_safe_float(gps.get("velocity", {}).get("value", 0)),
-        climate_temp=_normalize_climate_temp(ev.get("acTempVal", "normal")),
-        climate_target_temp=_safe_positive_float(ev.get("acTempCelsiusVal")),
-        climate_duration=_safe_int(ev.get("acDurationSetting", 0)),
+        climate_temp=_normalize_climate_temp(ev.get("acTempVal")),
+        climate_target_temp=_safe_optional_float(ev.get("acTempCelsiusVal")),
+        climate_duration=_parse_climate_duration(ev.get("acDurationSetting")),
         climate_defrost=_parse_auto_defrost(ev.get("acDefAutoSetting")),
+        climate_remaining_time=_safe_optional_int(climate_status.get("remainingTimeInMinutes")),
+        climate_can_be_enabled=_optional_bool(climate_status.get("canBeEnabled")),
+        climate_total_time=_parse_climate_total_time(ev.get("acTotalTime")),
+        climate_max_extension_time=_safe_int(climate_control.get("maxExtensionTimeInMinutes")),
+        climate_current_extension_time=_safe_int(climate_control.get("currentExtensionTimeInMinutes")),
+        climate_can_be_extended_multiple_times=_optional_bool(
+            climate_control.get("canBeExtendedMultipleTimes")),
+        climate_extension_options=extension_options,
         has_fuel=has_fuel,
         fuel_level=fuel_level,
         fuel_range=fuel_range,
@@ -1992,22 +2408,108 @@ def parse_charge_schedule(dashboard: dict) -> list[dict]:
     return rules
 
 
+def _empty_climate_timer() -> dict:
+    return {"enabled": False, "days": [], "start_time": "00:00"}
+
+
+def _climate_timer_start_time(raw) -> str:
+    """Read acStartTime1 the way the app does: "HHMM", with overflow carried over."""
+    if not isinstance(raw, str) or raw in ("unknown", "9999"):
+        return "00:00"
+    hours = _js_parse_int(raw[0:2])
+    minutes = _js_parse_int(raw[2:4])
+    if hours is None or minutes is None:
+        return "00:00"
+    total = (hours * 60 + minutes) % (24 * 60)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _parse_climate_timer(entry) -> dict:
+    """Parse one acTimerSettings entry; anything but an "ON" entry is empty."""
+    if not isinstance(entry, dict) or entry.get("acTimerCommand") != "ON":
+        return _empty_climate_timer()
+    raw_days = entry.get("acDayOfWeek")
+    days: list[str] = []
+    if isinstance(raw_days, str) and raw_days not in ("invalid", "unknown"):
+        days = [day for day in raw_days.split(",") if day in _SCHEDULE_DAYS]
+    raw_option = entry.get("acTimerOption")
+    option = raw_option if isinstance(raw_option, dict) else {}
+    return {
+        "enabled": True,
+        "days": days,
+        "start_time": _climate_timer_start_time(option.get("acStartTime1")),
+    }
+
+
+def _normalize_schedule_time(value) -> str:
+    """Return a schedule time given as "HH:MM" or "HHMM" as "HH:MM"."""
+    text = value.replace(":", "") if isinstance(value, str) else ""
+    if len(text) != 4 or any(ch not in "0123456789" for ch in text):
+        raise ValueError(f"start_time must be HH:MM, got {value!r}")
+    hours, minutes = int(text[:2]), int(text[2:])
+    if hours > 23 or minutes > 59:
+        raise ValueError(f"start_time must be HH:MM, got {value!r}")
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _apply_climate_schedule_rule(entry: dict, rule: dict) -> dict:
+    """Return entry with the changes in rule applied."""
+    if not isinstance(rule, dict):
+        raise ValueError("Each climate schedule rule must be a dict")
+    result = dict(entry)
+    if "days" in rule:
+        days = rule["days"]
+        if isinstance(days, str):
+            days = [day.strip() for day in days.split(",") if day.strip()]
+        if not isinstance(days, list) or any(day not in _SCHEDULE_DAYS for day in days):
+            raise ValueError(f"days must be among {list(_SCHEDULE_DAYS)}, got {rule['days']!r}")
+        result["days"] = list(days)
+    if "start_time" in rule:
+        result["start_time"] = _normalize_schedule_time(rule["start_time"])
+    if "enabled" in rule:
+        if not isinstance(rule["enabled"], bool):
+            raise ValueError("enabled must be True or False")
+        result["enabled"] = rule["enabled"]
+    elif "days" in rule or "start_time" in rule:
+        result["enabled"] = True
+    return result
+
+
+def _schedule_minutes(entry: dict) -> list[int]:
+    """Return the entry's start times as minutes from the start of a Sunday-first week."""
+    hours, minutes = (int(part) for part in entry["start_time"].split(":"))
+    return [_SCHEDULE_DAYS[day] * 24 * 60 + hours * 60 + minutes for day in entry["days"]]
+
+
+def _climate_entries_too_close(entry: dict, other: dict) -> bool:
+    """Return whether two entries start less than 40 minutes apart.
+
+    Like the app, the week runs from Sunday to Saturday and doesn't wrap.
+    """
+    return any(
+        abs(mine - theirs) < _SCHEDULE_MIN_GAP_MINUTES
+        for mine in _schedule_minutes(entry)
+        for theirs in _schedule_minutes(other)
+    )
+
+
 def parse_climate_schedule(dashboard: dict) -> list[dict]:
-    """Parse climate schedule from a dashboard response."""
-    ev = dashboard.get("evStatus", {})
-    raw = ev.get("acTimerSettings", [])
-    rules = []
-    for entry in raw:
-        cmd = entry.get("acTimerCommand", "off").lower()
-        enabled = cmd not in ("off", "")
-        days_str = entry.get("acDayOfWeek", "")
-        days = [d.strip() for d in days_str.split(",") if d.strip() and d.strip() != "unknown"] if days_str else []
-        opts = entry.get("acTimerOption", {})
-        rules.append({
-            "enabled": enabled,
-            "days": days,
-            "start_time": _format_hhmm(opts.get("acStartTime1", "0000")),
-        })
+    """Parse the climate schedule from a dashboard response, as the app does.
+
+    Returns at least seven entries: the reported ones replace empty entries in
+    order. Only an entry whose acTimerCommand is exactly "ON" is enabled; any
+    other entry is empty (disabled, no days, 00:00).
+    """
+    rules = [_empty_climate_timer() for _ in range(7)]
+    ev = dashboard.get("evStatus")
+    raw = ev.get("acTimerSettings") if isinstance(ev, dict) else None
+    if isinstance(raw, list):
+        for index, entry in enumerate(raw):
+            parsed = _parse_climate_timer(entry)
+            if index < len(rules):
+                rules[index] = parsed
+            else:
+                rules.append(parsed)
     return rules
 
 

@@ -203,22 +203,31 @@ pymyhondaplus climate-stop
 pymyhondaplus climate-start --temperature 21.5
 pymyhondaplus climate-start --temperature 21.5 --no-defrost
 
+# Add 10 or 20 minutes while climate is running
+pymyhondaplus climate-extend --minutes 10
+
 # View current climate settings
 pymyhondaplus climate-settings
 
-# Configure temperature, duration, and defrost
-pymyhondaplus climate-settings-set --temp hotter --duration 30
-pymyhondaplus climate-settings-set --temp cooler --duration 10 --no-defrost
-pymyhondaplus climate-settings-set --temp normal --duration 20
+# Change the saved settings; the ones you leave out stay as they are
+pymyhondaplus climate-settings-set --temp hotter
+pymyhondaplus climate-settings-set --duration 10 --no-defrost
+pymyhondaplus climate-settings-set --temperature 21.5
 ```
 
-Temperature options: `cooler`, `normal`, `hotter`. Duration: `10`, `20`, or `30` minutes. Defrost is on by default, use `--no-defrost` to disable.
+`climate-start` without options sends what the My Honda+ app's climate button sends: the saved auto defrost setting, and the target temperature the vehicle reports (or its default). On vehicles with the `remote_engine` capability whose climate can't be extended more than once, it sends the last temperature you started with instead, and none before the first. `--defrost` and `--no-defrost` override the saved setting for this start.
 
-`--temperature` takes degrees Celsius and requires the `specific_temperature` capability. The library validates the value against the range the vehicle reports. Without `--temperature`, `climate-start` uses the target that a vehicle with this capability reports, then the vehicle's default, and stops with an error if neither is available. `climate-settings-set` covers only the `cooler`, `normal`, and `hotter` modes. On vehicles that report a value in degrees, `status` and `climate-settings` show the target temperature.
+`--temperature` takes degrees Celsius and requires the `specific_temperature` capability. The value must be one the app offers: the vehicle's minimum plus a multiple of its step, up to its maximum.
+
+`climate-settings-set` options: `--temp` (`cooler`, `normal`, `hotter`) on vehicles without numeric climate control, `--temperature` on vehicles with it, `--duration` (`10`, `20` or `30` minutes) and `--defrost`/`--no-defrost`. Like the app, it sends nothing when the settings wouldn't change, or when the vehicle reports no duration and you don't choose one. On vehicles with the `remote_climate` capability it works while climate isn't running, unless the vehicle hides the settings button; with the `climate_schedule` capability it always works.
+
+`climate-extend` works while climate is running, when the vehicle offers that extension and allows it: some vehicles allow only one extension per session.
+
+On vehicles that report a value in degrees, `status` and `climate-settings` show the target temperature. At the vehicle's minimum or maximum they show the label the My Honda+ app uses, with the value in brackets: `Lo (16.0 °C)`, `Hi (30.0 °C)`.
 
 ### Climate schedule
 
-Schedule automatic climate start times (up to 7 slots):
+Schedule automatic climate start times (7 slots):
 
 ```bash
 # View current schedule
@@ -231,6 +240,8 @@ pymyhondaplus climate-schedule-set --days sat,sun --start 09:00 --slot 2
 # Clear all slots
 pymyhondaplus climate-schedule-clear
 ```
+
+`climate-schedule-set` changes only the slot you choose. Like the app, it refuses a slot without days, or one that starts less than 40 minutes from another enabled slot (also across midnight, except from Saturday night to Sunday morning), and sends nothing when the schedule wouldn't change.
 
 ### Charging
 
@@ -443,7 +454,9 @@ v.ui_config.climate_temp_min                    # None, or the lowest target tem
 v.ui_config.climate_temp_max                    # None, or the highest target temperature
 v.ui_config.climate_temp_step                   # None, or the step between target temperatures
 v.ui_config.climate_temp_default                # None, or the default target temperature
-v.ui_config.validate_climate_temperature(21.5)  # Raises ValueError if the value doesn't fit
+v.ui_config.climate_temperature_values()       # [15.0, 15.5, ...], the temperatures the app offers
+v.ui_config.validate_climate_temperature(21.5)  # Raises ValueError unless the value is one of them
+v.ui_config.climate_temperature_limit(16.0)     # "low" or "high" where the app shows "Lo" or "Hi", else None
 
 # Subscription
 v.subscription.package_name     # "My Honda+"
@@ -496,9 +509,12 @@ gf = api.wait_for_geofence("JHMZC7840LXXXXXX")  # None when deleted
 v["vin"]            # "JHMZC7840LXXXXXX"
 v.get("fuel_type")  # "E"
 
-# Vehicle status — returns EVStatus dataclass
+# Vehicle status, as an EVStatus dataclass. get_ev_status() also applies the
+# climate state the app shows right after a climate command; parse_ev_status()
+# only parses the response.
 from pymyhondaplus import parse_ev_status
 dashboard = api.get_dashboard("JHMZC7840LXXXXXX")
+ev = api.get_ev_status("JHMZC7840LXXXXXX", dashboard)
 ev = parse_ev_status(dashboard)
 ev.battery_level    # 82
 ev.charge_status    # "stopped"
@@ -506,7 +522,12 @@ ev.doors_locked     # True
 ev.has_fuel         # True (False on BEVs, which report no fuel gauge)
 ev.fuel_level       # 100 (percent; 0 when has_fuel is False)
 ev.fuel_range       # 598 (petrol driving range; 0 when has_fuel is False)
-ev.climate_target_temp # 21.5 (degrees Celsius; None when the vehicle reports no value in degrees)
+ev.climate_target_temp # 21.5 (degrees Celsius as reported, 0 included; None when missing)
+ev.climate_temp        # "cooler", "normal", "hotter", or "unknown" when the vehicle reports no preset
+ev.climate_duration    # 10, 20, 30, -1 for "not specified", or None when the vehicle reports none
+ev.climate_active      # True, False, or None when the vehicle doesn't report it
+ev.climate_remaining_time  # minutes, or None
+ev.climate_extension_usable(10)  # True if a 10-minute extension can be used now
 ev["battery_level"] # also works (backward compat)
 
 # Trips (all pages, parsed as dicts)
@@ -530,9 +551,11 @@ api.set_charge_schedule("JHMZC7840LXXXXXX", [
     {"days": "mon,tue,wed", "location": "all", "start_time": "07:00", "end_time": "08:00"},
 ])
 
-# Climate schedule
+# Climate schedule: rules[i] changes slot i, an empty dict leaves it as it is.
+# Returns "" when nothing changes.
 climate = api.get_climate_schedule("JHMZC7840LXXXXXX")
 api.set_climate_schedule("JHMZC7840LXXXXXX", [
+    {},
     {"days": "mon,tue,fri", "start_time": "07:00"},
 ])
 
@@ -550,9 +573,17 @@ elif result.timed_out:
 else:
     print(f"Command failed: {result.reason or result.status}")
 
-# Start climate control. temperature requires the specific_temperature
-# capability and must fall within the range in v.ui_config.
+# Start climate control. Without arguments it sends what the app's climate
+# button sends. temperature requires the specific_temperature capability and
+# must be one of v.ui_config.climate_temperature_values().
 cmd_id = api.remote_climate_start("JHMZC7840LXXXXXX", temperature=21.5, defrost=True)
+
+# Extend running climate by 10 or 20 minutes
+cmd_id = api.remote_climate_extend("JHMZC7840LXXXXXX", 10)
+
+# Change the saved climate settings; None keeps the reported value.
+# Returns "" when there's nothing to send.
+cmd_id = api.set_climate_settings("JHMZC7840LXXXXXX", duration=20, defrost=False)
 
 # CommandResult fields:
 #   result.complete    — True if the server returned a final answer

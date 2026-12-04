@@ -50,6 +50,9 @@ class _FakeAPI:
     def get_dashboard_cached(self, vin: str, language: str = "it"):
         return self._dashboard_payload()
 
+    def get_ev_status(self, vin: str, dashboard: dict):
+        return cli.parse_ev_status(dashboard)
+
     def refresh_location(self, vin: str):
         self.refresh_location_called = True
         return "loc-cmd-1"
@@ -319,110 +322,189 @@ def test_climate_settings_shows_defrost(monkeypatch, capsys, defrost, shown):
     assert line.split()[-1].lower() == shown
 
 
-class _ClimateStartAPI(_FakeAPI):
-    def __init__(self, *args, error=None, **kwargs):
+class _ClimateAPI(_FakeAPI):
+    def __init__(self, *args, error=None, result="cmd-1", schedule=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.error = error
+        self.result = result
+        self.schedule = schedule if schedule is not None else [
+            {"enabled": False, "days": [], "start_time": "00:00"} for _ in range(7)
+        ]
         self.calls = []
 
-    def remote_climate_start(self, vin, temperature=None, defrost=True):
-        self.calls.append((vin, temperature, defrost))
+    def _call(self, name, *args, **kwargs):
+        self.calls.append((name, args, kwargs))
         if self.error:
             raise self.error
-        return "cmd-1"
+        return self.result
 
-    def _climate_ui_config(self, vin):
-        return self.tokens.vehicles[0].ui_config
+    def remote_climate_start(self, vin, temperature=None, defrost=None):
+        return self._call("start", vin, temperature=temperature, defrost=defrost)
+
+    def remote_climate_extend(self, vin, minutes):
+        return self._call("extend", vin, minutes)
+
+    def set_climate_settings(self, vin, temp=None, duration=None, defrost=None, temperature=None):
+        return self._call("settings", vin, temp=temp, duration=duration,
+                          defrost=defrost, temperature=temperature)
+
+    def get_climate_schedule(self, vin, fresh=False):
+        return [dict(rule) for rule in self.schedule]
+
+    def set_climate_schedule(self, vin, rules):
+        return self._call("schedule", vin, rules)
+
+
+def _climate_api():
+    return _ClimateAPI([
+        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
+    ], default_vin="VIN123")
+
+
+def _run_climate(monkeypatch, fake_api, *argv):
+    _patch_common(monkeypatch, fake_api)
+    waited = []
+    monkeypatch.setattr(cli, "_wait_command",
+                        lambda api, timeout, cmd_id, label: waited.append((cmd_id, label)) or 0)
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", *argv])
+    return cli.main(), waited
 
 
 @pytest.mark.parametrize("extra_args, expected", [
-    ([], (None, True)),
-    (["--temperature", "21.5"], (21.5, True)),
-    (["--no-defrost"], (None, False)),
-    (["--temperature", "18", "--no-defrost"], (18.0, False)),
+    ([], {"temperature": None, "defrost": None}),
+    (["--temperature", "21.5"], {"temperature": 21.5, "defrost": None}),
+    (["--defrost"], {"temperature": None, "defrost": True}),
+    (["--no-defrost"], {"temperature": None, "defrost": False}),
+    (["--temperature", "18", "--no-defrost"], {"temperature": 18.0, "defrost": False}),
 ])
 def test_climate_start_forwards_arguments(monkeypatch, capsys, extra_args, expected):
-    fake_api = _ClimateStartAPI([
+    fake_api = _climate_api()
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-start", "--yes", *extra_args)
+    assert rc == 0
+    assert fake_api.calls == [("start", ("VIN123",), expected)]
+
+
+@pytest.mark.parametrize("minutes", ["10", "20"])
+def test_climate_extend_forwards_minutes(monkeypatch, capsys, minutes):
+    fake_api = _climate_api()
+    rc, waited = _run_climate(monkeypatch, fake_api, "climate-extend", "--yes", "--minutes", minutes)
+    assert rc == 0
+    assert fake_api.calls == [("extend", ("VIN123", int(minutes)), {})]
+    assert waited[0][0] == "cmd-1"
+
+
+def test_climate_extend_rejects_other_minutes(monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _run_climate(monkeypatch, _climate_api(), "climate-extend", "--minutes", "30")
+
+
+def test_climate_extend_reports_unavailable_extension(monkeypatch, capsys):
+    fake_api = _climate_api()
+    fake_api.error = ValueError("Climate isn't running")
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-extend", "--yes", "--minutes", "10")
+    assert rc == 1
+    assert "Climate isn't running" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra_args, expected", [
+    ([], {"temp": None, "duration": None, "defrost": None, "temperature": None}),
+    (["--duration", "20"], {"temp": None, "duration": 20, "defrost": None, "temperature": None}),
+    (["--temp", "hotter", "--no-defrost"],
+     {"temp": "hotter", "duration": None, "defrost": False, "temperature": None}),
+    (["--temperature", "21.5"], {"temp": None, "duration": None, "defrost": None, "temperature": 21.5}),
+])
+def test_climate_settings_set_forwards_only_given_values(monkeypatch, capsys, extra_args, expected):
+    fake_api = _climate_api()
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-settings-set", "--yes", *extra_args)
+    assert rc == 0
+    assert fake_api.calls == [("settings", ("VIN123",), expected)]
+
+
+def test_climate_settings_set_reports_no_change(monkeypatch, capsys):
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    fake_api = _climate_api()
+    fake_api.result = ""
+    rc, waited = _run_climate(monkeypatch, fake_api, "climate-settings-set", "--yes", "--duration", "30")
+    assert rc == 0
+    assert waited == []
+    assert "no changes to send" in capsys.readouterr().out
+
+
+def test_climate_schedule_set_changes_only_its_slot(monkeypatch, capsys):
+    fake_api = _climate_api()
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-schedule-set", "--yes",
+                         "--slot", "3", "--days", "mon,fri", "--start", "07:30")
+    assert rc == 0
+    assert fake_api.calls == [("schedule", ("VIN123", [
+        {}, {}, {"enabled": True, "days": "mon,fri", "start_time": "07:30"},
+    ]), {})]
+
+
+def test_climate_schedule_clear_turns_every_slot_off(monkeypatch, capsys):
+    fake_api = _climate_api()
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-schedule-clear", "--yes")
+    assert rc == 0
+    assert fake_api.calls == [("schedule", ("VIN123", [{"enabled": False}] * 7), {})]
+
+
+def test_climate_schedule_clear_reports_no_change(monkeypatch, capsys):
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    fake_api = _climate_api()
+    fake_api.result = ""
+    rc, waited = _run_climate(monkeypatch, fake_api, "climate-schedule-clear", "--yes")
+    assert rc == 0
+    assert waited == []
+    assert "no changes to send" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("duration, shown", [(30, "30 mins"), (-1, "Not specified"), (None, "Unknown")])
+def test_climate_settings_shows_duration(monkeypatch, capsys, duration, shown):
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _patch_common(monkeypatch, _FakeAPI([
+        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
+    ], default_vin="VIN123"))
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
+    monkeypatch.setattr(cli, "parse_ev_status",
+                        lambda dashboard: _climate_settings_ev(climate_duration=duration))
+
+    assert cli.main() == 0
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Duration"))
+    assert line.endswith(shown)
+
+
+def test_climate_settings_uses_the_api_status(monkeypatch, capsys):
+    fake_api = _FakeAPI([
         {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
     ], default_vin="VIN123")
+    seen = []
+    fake_api.get_ev_status = lambda vin, dashboard: seen.append(vin) or _climate_settings_ev()
     _patch_common(monkeypatch, fake_api)
-    monkeypatch.setattr(cli, "_wait_command", lambda api, timeout, cmd_id, label: 0)
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-start", "--yes", *extra_args])
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "--json", "climate-settings"])
 
     assert cli.main() == 0
-    assert fake_api.calls == [("VIN123", *expected)]
+    assert seen == ["VIN123"]
 
 
-def _numeric_climate_vehicle(default=None):
-    return Vehicle(
-        vin="VIN123", name="CR-V",
-        capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=True),
-        ui_config=UIConfiguration(climate_temp_default=default),
-    )
-
-
-@pytest.mark.parametrize("reported, default, expected", [
-    (21.5, 22.0, 21.5),
-    (None, 22.0, 22.0),
-])
-def test_climate_start_uses_reported_then_default_temperature(monkeypatch, capsys, reported, default, expected):
-    fake_api = _ClimateStartAPI([_numeric_climate_vehicle(default)], default_vin="VIN123")
-    _patch_common(monkeypatch, fake_api)
-    monkeypatch.setattr(cli, "_wait_command", lambda api, timeout, cmd_id, label: 0)
-    monkeypatch.setattr(cli, "parse_ev_status",
-                        lambda dashboard: _climate_settings_ev(climate_target_temp=reported))
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-start", "--yes"])
-
-    assert cli.main() == 0
-    assert fake_api.calls == [("VIN123", expected, True)]
-
-
-def test_climate_start_chosen_temperature_skips_dashboard(monkeypatch, capsys):
-    fake_api = _ClimateStartAPI([_numeric_climate_vehicle(22.0)], default_vin="VIN123")
-    _patch_common(monkeypatch, fake_api)
-    monkeypatch.setattr(cli, "_wait_command", lambda api, timeout, cmd_id, label: 0)
+def test_climate_start_leaves_the_dashboard_to_the_library(monkeypatch, capsys):
+    fake_api = _climate_api()
     monkeypatch.setattr(cli, "_get_dashboard", lambda *a, **k: pytest.fail("dashboard requested"))
-    monkeypatch.setattr(cli.sys, "argv",
-                        ["pymyhondaplus", "climate-start", "--yes", "--temperature", "18"])
-
-    assert cli.main() == 0
-    assert fake_api.calls == [("VIN123", 18.0, True)]
-
-
-def test_climate_start_stops_without_any_temperature(monkeypatch, capsys):
-    fake_api = _ClimateStartAPI([_numeric_climate_vehicle()], default_vin="VIN123")
-    _patch_common(monkeypatch, fake_api)
-    monkeypatch.setattr(cli, "parse_ev_status", lambda dashboard: _climate_settings_ev())
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-start", "--yes"])
-
-    assert cli.main() == 1
-    assert fake_api.calls == []
-    assert "--temperature" in capsys.readouterr().err
-
-
-def test_climate_start_without_capability_skips_dashboard(monkeypatch, capsys):
-    vehicle = Vehicle(vin="VIN123", name="Honda e",
-                      capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=False))
-    fake_api = _ClimateStartAPI([vehicle], default_vin="VIN123")
-    _patch_common(monkeypatch, fake_api)
-    monkeypatch.setattr(cli, "_wait_command", lambda api, timeout, cmd_id, label: 0)
-    monkeypatch.setattr(cli, "_get_dashboard", lambda *a, **k: pytest.fail("dashboard requested"))
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-start", "--yes"])
-
-    assert cli.main() == 0
-    assert fake_api.calls == [("VIN123", None, True)]
+    rc, _ = _run_climate(monkeypatch, fake_api, "climate-start", "--yes")
+    assert rc == 0
+    assert fake_api.calls == [("start", ("VIN123",), {"temperature": None, "defrost": None})]
 
 
 def test_climate_start_reports_out_of_range_temperature(monkeypatch, capsys):
-    fake_api = _ClimateStartAPI([
-        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
-    ], default_vin="VIN123", error=ValueError("temperature must be between 16.0 and 30.0"))
+    fake_api = _climate_api()
+    fake_api.error = ValueError("temperature must be 16.0 plus a multiple of 0.5, up to 30.0")
     _patch_common(monkeypatch, fake_api)
     monkeypatch.setattr(cli.sys, "argv",
                         ["pymyhondaplus", "climate-start", "--yes", "--temperature", "40"])
 
     assert cli.main() == 1
-    assert "between 16.0 and 30.0" in capsys.readouterr().err
+    assert "up to 30.0" in capsys.readouterr().err
 
 
 def test_remote_command_timeout_exits_with_error(monkeypatch, capsys):
@@ -982,3 +1064,76 @@ def test_logout_forget_device_with_only_device_key(monkeypatch, tmp_path, capsys
 
     assert rc == 0
     assert storage.calls == ["clear"]
+
+
+@pytest.mark.parametrize("interior, shown", [(9.0, "9 °C"), (21.5, "21.5 °C")])
+def test_climate_settings_shows_interior_without_trailing_zero(monkeypatch, capsys, interior, shown):
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _patch_common(monkeypatch, _FakeAPI([
+        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
+    ], default_vin="VIN123"))
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
+    monkeypatch.setattr(cli, "parse_ev_status",
+                        lambda dashboard: _climate_settings_ev(interior_temp=interior))
+
+    assert cli.main() == 0
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Interior"))
+    assert line.endswith(shown)
+
+
+def test_watch_shows_interior_without_trailing_zero():
+    line = cli._format_watch_fields({"interior_temp": 9.0, "temp_unit": "c"},
+                                    {"interior_temp": cli.WATCH_FIELDS["interior_temp"]},
+                                    t=lambda key, **kw: key)
+    assert line == "Interior: 9 °C"
+
+
+def _numeric_vehicle():
+    return Vehicle(
+        vin="VIN123", name="CR-V",
+        capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=True),
+        ui_config=UIConfiguration(climate_temp_min=16.0, climate_temp_max=30.0, climate_temp_step=0.5),
+    )
+
+
+@pytest.mark.parametrize("lang, target, shown", [
+    ("en_US.UTF-8", 16.0, "Lo (16.0 °C)"),
+    ("en_US.UTF-8", 30.0, "Hi (30.0 °C)"),
+    ("en_US.UTF-8", 21.5, "21.5 °C"),
+    ("it_IT.UTF-8", 16.0, "Lo (16.0 °C)"),
+    ("de_DE.UTF-8", 30.0, "Max (30.0 °C)"),
+])
+@pytest.mark.parametrize("command", ["climate-settings", "status"])
+def test_target_temperature_shows_lo_hi_and_value(monkeypatch, capsys, command, lang, target, shown):
+    monkeypatch.setenv("LANG", lang)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _patch_common(monkeypatch, _FakeAPI([_numeric_vehicle()], default_vin="VIN123"))
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", command])
+    real_parse = cli.parse_ev_status
+
+    def fake_parse(dashboard):
+        ev = real_parse({"evStatus": {}, "climateControl": {}})
+        ev.climate_target_temp = target
+        return ev
+
+    monkeypatch.setattr(cli, "parse_ev_status", fake_parse)
+
+    assert cli.main() == 0
+    out = capsys.readouterr().out
+    assert any(line.rstrip().endswith(shown) for line in out.splitlines()), out
+
+
+def test_target_temperature_without_stored_range_shows_only_the_value(monkeypatch, capsys):
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _patch_common(monkeypatch, _FakeAPI([
+        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
+    ], default_vin="VIN123"))
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
+    monkeypatch.setattr(cli, "parse_ev_status",
+                        lambda dashboard: _climate_settings_ev(climate_target_temp=16.0))
+
+    assert cli.main() == 0
+    line = next(row for row in capsys.readouterr().out.splitlines() if "Target" in row)
+    assert line.endswith(" 16.0 °C")

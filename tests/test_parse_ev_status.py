@@ -191,13 +191,10 @@ def test_climate_settings(dashboard_ev):
 
 
 def test_climate_temp_mapping(dashboard_ev):
+    # Request codes aren't dashboard values: the dashboard reports labels.
     dashboard_ev["evStatus"]["acTempVal"] = "03"
-    assert parse_ev_status(dashboard_ev)["climate_temp"] == "hotter"
+    assert parse_ev_status(dashboard_ev)["climate_temp"] == "unknown"
 
-    dashboard_ev["evStatus"]["acTempVal"] = "05"
-    assert parse_ev_status(dashboard_ev)["climate_temp"] == "cooler"
-
-    # Dashboard sometimes returns text labels instead of codes
     dashboard_ev["evStatus"]["acTempVal"] = "warm"
     assert parse_ev_status(dashboard_ev)["climate_temp"] == "hotter"
 
@@ -330,7 +327,7 @@ def test_climate_target_temp_parses_degrees(dashboard_ev, raw, expected):
     assert ev["climate_temp"] == "unknown"
 
 
-@pytest.mark.parametrize("raw", ["unknown", "not specified", "nan", "inf", None, 0, "0", -1, True, {}, []])
+@pytest.mark.parametrize("raw", ["unknown", "not specified", "nan", "inf", None, True, {}, []])
 def test_climate_target_temp_rejects_unusable_values(dashboard_ev, raw):
     dashboard_ev["evStatus"]["acTempCelsiusVal"] = raw
     assert parse_ev_status(dashboard_ev)["climate_target_temp"] is None
@@ -355,7 +352,7 @@ def test_malformed_numeric_fields_do_not_crash(dashboard_ev):
     assert ev["battery_level"] == 0
     assert ev["range_climate_on"] == 0
     assert ev["charge_limit_home"] == 0
-    assert ev["climate_duration"] == 0
+    assert ev["climate_duration"] is None
     assert ev["speed"] == 0.0
     assert ev["cabin_temp"] is None
     assert ev["odometer"] == 0

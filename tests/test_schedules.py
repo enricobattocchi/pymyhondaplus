@@ -70,7 +70,7 @@ class TestChargeSchedule:
 class TestClimateSchedule:
     def test_parse_active_slots(self, dashboard_ev):
         rules = parse_climate_schedule(dashboard_ev)
-        assert len(rules) == 3
+        assert len(rules) == 7
 
         assert rules[0]["enabled"] is True
         assert rules[0]["days"] == ["mon", "tue", "fri"]
@@ -80,10 +80,11 @@ class TestClimateSchedule:
         assert rules[1]["days"] == []  # "unknown" is filtered out
 
         assert rules[2]["enabled"] is False
+        assert rules[3:] == [{"enabled": False, "days": [], "start_time": "00:00"}] * 4
 
     def test_parse_empty_dashboard(self):
         rules = parse_climate_schedule({})
-        assert rules == []
+        assert rules == [{"enabled": False, "days": [], "start_time": "00:00"}] * 7
 
     def test_unknown_days_filtered(self):
         dashboard = {
@@ -101,7 +102,7 @@ class TestClimateSchedule:
         assert rules[0]["days"] == []
         assert rules[0]["enabled"] is False
 
-    def test_timer_command(self):
+    def test_only_on_is_active(self):
         dashboard = {
             "evStatus": {
                 "acTimerSettings": [
@@ -113,6 +114,9 @@ class TestClimateSchedule:
                 ],
             },
         }
+        rules = parse_climate_schedule(dashboard)
+        assert rules[0] == {"enabled": False, "days": [], "start_time": "00:00"}
+        dashboard["evStatus"]["acTimerSettings"][0]["acTimerCommand"] = "ON"
         rules = parse_climate_schedule(dashboard)
         assert rules[0]["enabled"] is True
         assert rules[0]["days"] == ["sat", "sun"]
