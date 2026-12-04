@@ -215,7 +215,7 @@ pymyhondaplus climate-settings-set --duration 10 --no-defrost
 pymyhondaplus climate-settings-set --temperature 21.5
 ```
 
-`climate-start` without options sends what the My Honda+ app's climate button sends: the saved auto defrost setting, and the target temperature the vehicle reports (or its default). On vehicles with the `remote_engine` capability whose climate can't be extended more than once, it sends the last temperature you started with instead, and none before the first. `--defrost` and `--no-defrost` override the saved setting for this start.
+`climate-start` without options sends what the My Honda+ app's climate button sends: the saved auto defrost setting, and the target temperature the vehicle reports (or its default). On vehicles with the `remote_engine` capability whose climate can't be extended more than once, it sends the last temperature you started with instead, and none before the first. `--defrost` and `--no-defrost` override the saved setting for this start. `--defrost` and `--no-defrost` send the auto defrost setting the same way the My Honda+ app does. What the vehicle does with it depends on the vehicle.
 
 `--temperature` takes degrees Celsius and requires the `specific_temperature` capability. The value must be one the app offers: the vehicle's minimum plus a multiple of its step, up to its maximum.
 
@@ -223,7 +223,9 @@ pymyhondaplus climate-settings-set --temperature 21.5
 
 `climate-extend` works while climate is running, when the vehicle offers that extension and allows it: some vehicles allow only one extension per session.
 
-On vehicles that report a value in degrees, `status` and `climate-settings` show the target temperature. At the vehicle's minimum or maximum they show the label the My Honda+ app uses, with the value in brackets: `Lo (16.0 °C)`, `Hi (30.0 °C)`.
+On vehicles that report a value in degrees, `status` and `climate-settings` show the target temperature. At the vehicle's minimum or maximum they show the label the My Honda+ app uses, with the value in brackets: `Lo (16.0 °C)`, `Hi (30.0 °C)`. On those vehicles `climate-settings` shows only the temperature in degrees, without the preset row (Colder, Normal, Warmer), as the app does.
+
+`climate-settings` and `climate-schedule` print their labels in your language, with the My Honda+ app's wording where the app has one.
 
 ### Climate schedule
 

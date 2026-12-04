@@ -148,3 +148,57 @@ def test_label_translations_german():
     assert t("boot_label") == "Kofferraum"
     assert t("open") == "Geöffnet"
     assert t("closed") == "Geschlossen"
+
+
+APP_CLIMATE_SETTINGS_LABELS = {
+    "en": ("Target climate", "Colder", "Normal", "Warmer", "Pre-conditioning time", "Current temperature"),
+    "it": ("Climatizzazione desiderata", "Più freddo", "Normale", "Più caldo",
+           "Orario di precondizionamento", "Temperatura attuale"),
+    "de": ("Solltemperatur", "Kälter", "Normal", "Wärmer", "Vorklimatisierungszeit", "Aktuelle Temperatur"),
+    "pl": ("Docelowa temperatura", "Niższa", "Optymalna", "Wyższa", "Czas regulacji temperatury",
+           "Bieżąca temperatura"),
+}
+
+CLIMATE_SETTINGS_KEYS = ("climate_preset_label", "climate_preset_cooler", "climate_preset_normal",
+                         "climate_preset_hotter", "climate_duration_label", "climate_current_temp_label")
+
+
+def test_all_languages_have_climate_settings_labels():
+    for lang, strings in TRANSLATIONS.items():
+        missing = set(CLIMATE_SETTINGS_KEYS) - set(strings)
+        assert not missing, f"{lang} is missing keys: {missing}"
+
+
+def test_climate_settings_labels_match_the_app():
+    for lang, expected in APP_CLIMATE_SETTINGS_LABELS.items():
+        assert tuple(TRANSLATIONS[lang][key] for key in CLIMATE_SETTINGS_KEYS) == expected
+
+
+APP_DEFROST_LABELS = {"en": ("On", "Off"), "it": ("On", "Off"), "de": ("Ein", "Aus"),
+                      "es": ("Activado", "Desactivado"), "fr": ("Marche", "Arrêt")}
+
+
+def test_defrost_on_off_match_the_app():
+    for lang, strings in TRANSLATIONS.items():
+        assert {"climate_defrost_on", "climate_defrost_off"} <= set(strings), lang
+    for lang, expected in APP_DEFROST_LABELS.items():
+        strings = TRANSLATIONS[lang]
+        assert (strings["climate_defrost_on"], strings["climate_defrost_off"]) == expected
+
+
+SCHEDULE_KEYS = ("climate_schedule_heading", "climate_schedule_empty", "day_mon", "day_tue",
+                 "day_wed", "day_thu", "day_fri", "day_sat", "day_sun")
+
+
+def test_all_languages_have_climate_schedule_strings():
+    for lang, strings in TRANSLATIONS.items():
+        missing = set(SCHEDULE_KEYS) - set(strings)
+        assert not missing, f"{lang} is missing keys: {missing}"
+        assert "{number}" in strings["climate_schedule_heading"], lang
+
+
+def test_climate_schedule_heading_matches_the_app():
+    expected = {"en": "Climate schedule {number}", "it": "Programma di climatizzazione {number}",
+                "de": "Klimaplan {number}", "hu": "{number}. klímaterv"}
+    for lang, heading in expected.items():
+        assert TRANSLATIONS[lang]["climate_schedule_heading"] == heading

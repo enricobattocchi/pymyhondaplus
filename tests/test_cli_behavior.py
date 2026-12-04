@@ -306,7 +306,7 @@ def test_climate_settings_shows_target_temp_when_reported(monkeypatch, capsys, t
     assert ("21.5 °C" in out) is shown
 
 
-@pytest.mark.parametrize("defrost, shown", [(True, "on"), (False, "off"), (None, "unknown")])
+@pytest.mark.parametrize("defrost, shown", [(True, "On"), (False, "Off"), (None, "Unknown")])
 def test_climate_settings_shows_defrost(monkeypatch, capsys, defrost, shown):
     monkeypatch.setenv("LANG", "en_US.UTF-8")
     monkeypatch.delenv("LC_ALL", raising=False)
@@ -319,7 +319,7 @@ def test_climate_settings_shows_defrost(monkeypatch, capsys, defrost, shown):
 
     assert cli.main() == 0
     line = next(row for row in capsys.readouterr().out.splitlines() if "efrost" in row)
-    assert line.split()[-1].lower() == shown
+    assert line.split()[-1] == shown
 
 
 class _ClimateAPI(_FakeAPI):
@@ -471,7 +471,7 @@ def test_climate_settings_shows_duration(monkeypatch, capsys, duration, shown):
                         lambda dashboard: _climate_settings_ev(climate_duration=duration))
 
     assert cli.main() == 0
-    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Duration"))
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Pre-conditioning time"))
     assert line.endswith(shown)
 
 
@@ -948,8 +948,8 @@ def test_climate_settings_shows_missing_temperatures_as_unknown(monkeypatch, cap
 
     assert cli.main() == 0
     lines = capsys.readouterr().out.splitlines()
-    assert any(line.startswith("Cabin:") and "Unknown" in line for line in lines)
-    assert any(line.startswith("Interior:") and "Unknown" in line for line in lines)
+    assert any(line.startswith("Current temperature:") and "Unknown" in line for line in lines)
+    assert any(line.startswith("Interior temp:") and "Unknown" in line for line in lines)
 
 
 def test_climate_settings_json_reports_missing_temperatures_as_null(monkeypatch, capsys):
@@ -1078,7 +1078,7 @@ def test_climate_settings_shows_interior_without_trailing_zero(monkeypatch, caps
                         lambda dashboard: _climate_settings_ev(interior_temp=interior))
 
     assert cli.main() == 0
-    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Interior"))
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Interior temp"))
     assert line.endswith(shown)
 
 
@@ -1135,5 +1135,122 @@ def test_target_temperature_without_stored_range_shows_only_the_value(monkeypatc
                         lambda dashboard: _climate_settings_ev(climate_target_temp=16.0))
 
     assert cli.main() == 0
-    line = next(row for row in capsys.readouterr().out.splitlines() if "Target" in row)
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Target temperature"))
     assert line.endswith(" 16.0 °C")
+
+
+def _climate_settings_lines(monkeypatch, capsys, lang, **overrides):
+    monkeypatch.setenv("LANG", lang)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _patch_common(monkeypatch, _FakeAPI([
+        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
+    ], default_vin="VIN123"))
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
+    monkeypatch.setattr(cli, "parse_ev_status",
+                        lambda dashboard: _climate_settings_ev(**overrides))
+    assert cli.main() == 0
+    return [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()]
+
+
+@pytest.mark.parametrize("preset, shown", [
+    ("cooler", "Colder"), ("normal", "Normal"), ("hotter", "Warmer"), ("unknown", "Unknown"),
+])
+def test_climate_settings_uses_the_app_labels(monkeypatch, capsys, preset, shown):
+    lines = _climate_settings_lines(monkeypatch, capsys, "en_US.UTF-8", climate_temp=preset)
+    assert f"Target climate: {shown}" in lines
+    assert "Pre-conditioning time: 30 mins" in lines
+    assert "Current temperature: 21 °C" in lines
+    assert "Interior temp: 19 °C" in lines
+
+
+def test_climate_settings_in_italian(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "it_IT.UTF-8", climate_temp="hotter")
+    assert "Climatizzazione desiderata: Più caldo" in lines
+    assert "Orario di precondizionamento: 30 min" in lines
+    assert "Temperatura attuale: 21 °C" in lines
+    assert "Temp. interna: 19 °C" in lines
+    assert not any(line.split(":")[0] in {"Temperature", "Duration", "Cabin", "Interior"}
+                   for line in lines)
+
+
+def test_climate_settings_shows_defrost_in_italian(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "it_IT.UTF-8", climate_defrost=False)
+    assert "Sbrinamento automatico: Off" in lines
+
+
+def test_climate_settings_hides_the_preset_on_numeric_vehicles(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "de_DE.UTF-8",
+                                    climate_temp="unknown", climate_target_temp=21.0)
+    assert [line for line in lines if line.startswith("Solltemperatur")] == ["Solltemperatur: 21.0 °C"]
+
+
+def test_climate_settings_keeps_an_unknown_preset_without_a_target_temperature(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "en_US.UTF-8", climate_temp="unknown")
+    assert "Target climate: Unknown" in lines
+
+
+@pytest.mark.parametrize("lang, extra_args, label", [
+    ("en_US.UTF-8", ["--no-defrost"], "Climate start (Auto-Defrost: Off)"),
+    ("it_IT.UTF-8", ["--defrost"], "Avvia climatizzatore (Sbrinamento automatico: On)"),
+    ("it_IT.UTF-8", ["--temperature", "21.5", "--no-defrost"],
+     "Avvia climatizzatore (21.5 °C, Sbrinamento automatico: Off)"),
+])
+def test_climate_start_label_is_translated(monkeypatch, capsys, lang, extra_args, label):
+    monkeypatch.setenv("LANG", lang)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _, waited = _run_climate(monkeypatch, _climate_api(), "climate-start", "--yes", *extra_args)
+    assert [w[1] for w in waited] == [label]
+
+
+@pytest.mark.parametrize("lang, extra_args, label", [
+    ("en_US.UTF-8", ["--temp", "hotter", "--duration", "20", "--defrost"],
+     "Climate settings (Warmer, 20 mins, Auto-Defrost: On)"),
+    ("it_IT.UTF-8", ["--temp", "cooler", "--duration", "10", "--no-defrost"],
+     "Impostazioni climatizzatore (Più freddo, 10 min, Sbrinamento automatico: Off)"),
+])
+def test_climate_settings_set_label_is_translated(monkeypatch, capsys, lang, extra_args, label):
+    monkeypatch.setenv("LANG", lang)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    _, waited = _run_climate(monkeypatch, _climate_api(), "climate-settings-set", "--yes", *extra_args)
+    assert [w[1] for w in waited] == [label]
+
+
+def _climate_schedule_out(monkeypatch, capsys, lang, schedule):
+    monkeypatch.setenv("LANG", lang)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    fake_api = _climate_api()
+    fake_api.schedule = schedule
+    _patch_common(monkeypatch, fake_api)
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-schedule"])
+    assert cli.main() == 0
+    return capsys.readouterr().out.splitlines()
+
+
+SCHEDULE_SLOT_2 = [
+    {"enabled": False, "days": ["sun"], "start_time": "06:00"},
+    {"enabled": True, "days": ["mon", "wed", "sun"], "start_time": "07:30"},
+]
+
+
+@pytest.mark.parametrize("lang, line", [
+    ("en_US.UTF-8", "Climate schedule 2: Mon,Wed,Sun  07:30"),
+    ("it_IT.UTF-8", "Programma di climatizzazione 2: lun,mer,dom  07:30"),
+    ("hu_HU.UTF-8", "2. klímaterv: H,Sze,V  07:30"),
+])
+def test_climate_schedule_is_translated(monkeypatch, capsys, lang, line):
+    assert _climate_schedule_out(monkeypatch, capsys, lang, SCHEDULE_SLOT_2) == [line]
+
+
+def test_climate_schedule_keeps_an_unexpected_day_as_is(monkeypatch, capsys):
+    schedule = [{"enabled": True, "days": ["mon", "xyz"], "start_time": "07:30"}]
+    assert _climate_schedule_out(monkeypatch, capsys, "it_IT.UTF-8", schedule) == [
+        "Programma di climatizzazione 1: lun,xyz  07:30"]
+
+
+@pytest.mark.parametrize("lang, line", [
+    ("en_US.UTF-8", "No climate schedule set."),
+    ("it_IT.UTF-8", "Nessun programma di climatizzazione impostato."),
+])
+def test_climate_schedule_empty_is_translated(monkeypatch, capsys, lang, line):
+    schedule = [{"enabled": False, "days": [], "start_time": "00:00"}]
+    assert _climate_schedule_out(monkeypatch, capsys, lang, schedule) == [line]

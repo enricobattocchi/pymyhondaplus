@@ -453,7 +453,7 @@ def _defrost_text(value, t) -> str:
     """Format the auto defrost setting, or the translated unknown label when it's missing."""
     if value is None:
         return t("unknown")
-    return "on" if value else "off"
+    return t("climate_defrost_on") if value else t("climate_defrost_off")
 
 
 def _vehicle_ui_config(api: HondaAPI, vin: str):
@@ -462,6 +462,20 @@ def _vehicle_ui_config(api: HondaAPI, vin: str):
         if vehicle["vin"] == vin:
             return getattr(vehicle, "ui_config", None)
     return None
+
+
+def _climate_preset_text(preset: str, t) -> str:
+    """Return the climate preset (cooler, normal, hotter) in the app's words."""
+    if preset in ("cooler", "normal", "hotter"):
+        return t(f"climate_preset_{preset}")
+    return t("unknown")
+
+
+def _climate_preset_rows(ev, t) -> list[tuple[str, str]]:
+    """Return the preset row, left out on vehicles that report a temperature in degrees instead."""
+    if ev['climate_temp'] not in ("cooler", "normal", "hotter") and ev.get("climate_target_temp") is not None:
+        return []
+    return [(t("climate_preset_label"), _climate_preset_text(ev['climate_temp'], t))]
 
 
 def _target_temp_rows(ev, t, ui_config=None) -> list[tuple[str, str]]:
@@ -486,12 +500,13 @@ def _handle_climate_start_command(api: HondaAPI, vin: str, args: argparse.Namesp
     Values the user doesn't give are left to the library, which takes them
     from the dashboard as the app does.
     """
-    label = get_translator()("cmd_climate_start")
+    t = get_translator()
+    label = t("cmd_climate_start")
     details = []
     if args.temperature is not None:
         details.append(f"{args.temperature} °C")
     if args.defrost is not None:
-        details.append(f"defrost={'on' if args.defrost else 'off'}")
+        details.append(f"{t('defrost_label')}: {_defrost_text(args.defrost, t)}")
     if details:
         label = f"{label} ({', '.join(details)})"
     return _wait_command(
@@ -548,12 +563,12 @@ def _handle_climate_settings_command(api: HondaAPI, vin: str, args: argparse.Nam
     tu = TEMP_UNIT_MAP.get(ev['temp_unit'], ev['temp_unit'])
     rows = [
         (t("climate_label"), _translate_field('climate_active', ev['climate_active'], t)),
-        ("Temperature", ev['climate_temp']),
+        *_climate_preset_rows(ev, t),
         *_target_temp_rows(ev, t, _vehicle_ui_config(api, vin)),
-        ("Duration", _duration_text(ev['climate_duration'], t)),
+        (t("climate_duration_label"), _duration_text(ev['climate_duration'], t)),
         (t("defrost_label"), _defrost_text(ev['climate_defrost'], t)),
-        ("Cabin", _temp_text(ev['cabin_temp'], tu, t)),
-        ("Interior", _temp_text(ev['interior_temp'], tu, t)),
+        (t("climate_current_temp_label"), _temp_text(ev['cabin_temp'], tu, t)),
+        (t("interior_temp_label"), _temp_text(ev['interior_temp'], tu, t)),
     ]
     w = max(len(label) for label, _ in rows)
     for label, value in rows:
@@ -566,16 +581,17 @@ def _handle_climate_settings_set_command(api: HondaAPI, vin: str, args: argparse
 
     Settings the user doesn't give keep the values the dashboard reports.
     """
+    t = get_translator()
     details = []
     if args.temp is not None:
-        details.append(args.temp)
+        details.append(_climate_preset_text(args.temp, t))
     if args.temperature is not None:
         details.append(f"{args.temperature} °C")
     if args.duration is not None:
-        details.append(f"{args.duration}min")
+        details.append(_duration_text(args.duration, t))
     if args.defrost is not None:
-        details.append(f"defrost={'on' if args.defrost else 'off'}")
-    label = get_translator()("cmd_climate_settings")
+        details.append(f"{t('defrost_label')}: {_defrost_text(args.defrost, t)}")
+    label = t("cmd_climate_settings")
     if details:
         label = f"{label} ({', '.join(details)})"
     return _wait_unless_unchanged(
@@ -643,14 +659,15 @@ def _handle_climate_schedule_command(api: HondaAPI, vin: str, args: argparse.Nam
         print(json.dumps(schedule, indent=2))
         return 0
 
+    t = get_translator()
     has_rules = False
     for i, rule in enumerate(schedule, 1):
         if rule["enabled"]:
             has_rules = True
-            days = ",".join(rule["days"])
-            print(f"Slot {i}: {days}  {rule['start_time']}")
+            days = ",".join(t(f"day_{day}", raw=day) for day in rule["days"])
+            print(f"{t('climate_schedule_heading').format(number=i)}: {days}  {rule['start_time']}")
     if not has_rules:
-        print("No climate schedule set.")
+        print(t("climate_schedule_empty"))
     return 0
 
 
