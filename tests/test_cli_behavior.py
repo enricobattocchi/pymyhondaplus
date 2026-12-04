@@ -1066,29 +1066,6 @@ def test_logout_forget_device_with_only_device_key(monkeypatch, tmp_path, capsys
     assert storage.calls == ["clear"]
 
 
-@pytest.mark.parametrize("interior, shown", [(9.0, "9 °C"), (21.5, "21.5 °C")])
-def test_climate_settings_shows_interior_without_trailing_zero(monkeypatch, capsys, interior, shown):
-    monkeypatch.setenv("LANG", "en_US.UTF-8")
-    monkeypatch.delenv("LC_ALL", raising=False)
-    _patch_common(monkeypatch, _FakeAPI([
-        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
-    ], default_vin="VIN123"))
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
-    monkeypatch.setattr(cli, "parse_ev_status",
-                        lambda dashboard: _climate_settings_ev(interior_temp=interior))
-
-    assert cli.main() == 0
-    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("Interior temp"))
-    assert line.endswith(shown)
-
-
-def test_watch_shows_interior_without_trailing_zero():
-    line = cli._format_watch_fields({"interior_temp": 9.0, "temp_unit": "c"},
-                                    {"interior_temp": cli.WATCH_FIELDS["interior_temp"]},
-                                    t=lambda key, **kw: key)
-    assert line == "Interior: 9 °C"
-
-
 def _numeric_vehicle():
     return Vehicle(
         vin="VIN123", name="CR-V",
@@ -1254,3 +1231,31 @@ def test_climate_schedule_keeps_an_unexpected_day_as_is(monkeypatch, capsys):
 def test_climate_schedule_empty_is_translated(monkeypatch, capsys, lang, line):
     schedule = [{"enabled": False, "days": [], "start_time": "00:00"}]
     assert _climate_schedule_out(monkeypatch, capsys, lang, schedule) == [line]
+
+
+def test_climate_settings_shows_unknown_climate_state(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "it_IT.UTF-8", climate_active=None)
+    assert "Controllo del clima: Sconosciuto" in lines
+
+
+@pytest.mark.parametrize("active, shown", [(True, "ON"), (False, "OFF"), (None, "Unknown")])
+def test_watch_shows_climate_state(active, shown):
+    line = cli._format_watch_fields({"climate_active": active},
+                                    {"climate_active": cli.WATCH_FIELDS["climate_active"]},
+                                    prev={"climate_active": "x"}, t=cli.get_translator("en"))
+    assert line == f"Climate: {shown}"
+
+
+def test_status_shows_unknown_climate_state(monkeypatch, capsys):
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    fake_api = _FakeAPI([
+        {"vin": "VIN123", "name": "Prelude", "plate": "", "fuel_type": "H"},
+    ], default_vin="VIN123")
+    payload = fake_api._dashboard_payload()
+    payload.setdefault("climateControl", {}).setdefault("status", {}).pop("isActive", None)
+    monkeypatch.setattr(fake_api, "_dashboard_payload", lambda: payload)
+    _patch_common(monkeypatch, fake_api)
+    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "status"])
+    assert cli.main() == 0
+    lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()]
+    assert "Climate control: Unknown" in lines

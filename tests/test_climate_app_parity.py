@@ -10,6 +10,7 @@ from pymyhondaplus import api as api_module
 from pymyhondaplus.api import (
     AuthTokens,
     HondaAPI,
+    HondaAPIError,
     UIConfiguration,
     Vehicle,
     VehicleCapabilities,
@@ -39,10 +40,13 @@ class FakeServer:
         self.calls = []
         self.poll_status = {}
         self.fail_refresh = False
+        self.no_status_uri = False
         self._next_id = 0
 
     def _command(self):
         self._next_id += 1
+        if self.no_status_uri:
+            return _response(202, {})
         return _response(202, {"statusQueryGetUri": f"https://x/status?id=cmd-{self._next_id}"})
 
     def __call__(self, method, path, **kwargs):
@@ -250,8 +254,11 @@ class TestParseClimateStatus:
         assert ev.climate_can_be_extended_multiple_times is None
         assert ev.climate_extension_options == []
 
-    def test_interior_temperature_is_not_truncated(self):
-        assert parse_ev_status(dashboard({"intTemp": "15.5"})).interior_temp == 15.5
+    @pytest.mark.parametrize("raw, expected", [("15.5", 15), ("15", 15), ("-3.7", -3), ("unknown", None)])
+    def test_interior_temperature_is_a_whole_number(self, raw, expected):
+        interior = parse_ev_status(dashboard({"intTemp": raw})).interior_temp
+        assert interior == expected
+        assert interior is None or type(interior) is int
 
 
 class TestExtensionAvailability:
@@ -601,6 +608,13 @@ class TestExtend:
         assert ev.climate_active is True
         assert ev.climate_remaining_time == 30
 
+    def test_refresh_after_extension_is_not_awaited(self, clock):
+        api, server = make_api(_running())
+        assert run(api, api.remote_climate_extend(VIN, 10)).success
+        polled = [path for method, path, _ in server.calls
+                  if method == "GET" and path.startswith("/euw/tsp/async-command-status")]
+        assert polled and all(path.endswith("id=cmd-1") for path in polled)
+
     def test_failed_refresh_does_not_undo_the_extension(self, clock):
         dash = _running()
         api, server = make_api(dash)
@@ -919,3 +933,33 @@ class TestClimateTemperatureLimit:
     def test_minimum_wins_when_limits_overlap(self):
         config = UIConfiguration(climate_temp_min=20.0, climate_temp_max=18.0)
         assert config.climate_temperature_limit(19.0) == "low"
+
+
+class TestClimateTemperatureValues:
+    def test_normal_step(self):
+        config = UIConfiguration(climate_temp_min=16.0, climate_temp_max=30.0, climate_temp_step=0.5)
+        values = config.climate_temperature_values()
+        assert values[0] == 16.0 and values[-1] == 30.0 and len(values) == 29
+
+    @pytest.mark.parametrize("step", [1e-20, 1e-7, 0.001])
+    def test_step_too_small_gives_only_the_minimum(self, step):
+        config = UIConfiguration(climate_temp_min=16.0, climate_temp_max=30.0, climate_temp_step=step)
+        assert config.climate_temperature_values() == [16.0]
+
+
+class TestNoStatusUrl:
+    """An accepted request without a status URL isn't "nothing to send"."""
+
+    def test_settings(self, clock):
+        api, server = make_api(dashboard())
+        server.no_status_uri = True
+        with pytest.raises(HondaAPIError):
+            api.set_climate_settings(VIN, defrost=False)
+        assert len(_settings(server)) == 1
+
+    def test_schedule(self, clock):
+        api, server = make_api(dashboard())
+        server.no_status_uri = True
+        with pytest.raises(HondaAPIError):
+            api.set_climate_schedule(VIN, [{"enabled": True, "days": ["mon"], "start_time": "07:00"}])
+        assert server.sent("/tsp/remote-climate-schedule") == 1

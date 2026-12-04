@@ -554,7 +554,7 @@ api.set_charge_schedule("JHMZC7840LXXXXXX", [
 ])
 
 # Climate schedule: rules[i] changes slot i, an empty dict leaves it as it is.
-# Returns "" when nothing changes.
+# Returns "" when nothing changes; raises HondaAPIError when Honda returns no command ID.
 climate = api.get_climate_schedule("JHMZC7840LXXXXXX")
 api.set_climate_schedule("JHMZC7840LXXXXXX", [
     {},
@@ -584,7 +584,7 @@ cmd_id = api.remote_climate_start("JHMZC7840LXXXXXX", temperature=21.5, defrost=
 cmd_id = api.remote_climate_extend("JHMZC7840LXXXXXX", 10)
 
 # Change the saved climate settings; None keeps the reported value.
-# Returns "" when there's nothing to send.
+# Returns "" when there's nothing to send; raises HondaAPIError when Honda returns no command ID.
 cmd_id = api.set_climate_settings("JHMZC7840LXXXXXX", duration=20, defrost=False)
 
 # CommandResult fields:

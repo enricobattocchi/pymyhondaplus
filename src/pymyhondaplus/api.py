@@ -83,6 +83,17 @@ def _safe_int(value, default: int = 0) -> int:
     return int(_safe_float(value, float(default)))
 
 
+def _require_command_id(command_id: str) -> str:
+    """Return command_id, or raise when Honda accepted a request without one.
+
+    Climate settings and schedule return "" only when there's nothing to
+    send, so a sent request must never return "".
+    """
+    if not command_id:
+        raise HondaAPIError(200, "Honda accepted the request but returned no command ID")
+    return command_id
+
+
 def _safe_optional_int(value) -> int | None:
     """Return value as an int, or None when it's missing or non-numeric."""
     if isinstance(value, bool):
@@ -117,6 +128,7 @@ def _dms_to_decimal(dms: str) -> float:
 # Climate values the dashboard reports, read the way the My Honda+ app reads
 # them: an exact lookup, so any other value means "not reported".
 _CLIMATE_PRESETS = {"cool": "cooler", "normal": "normal", "warm": "hotter"}
+_MAX_CLIMATE_TEMPERATURE_VALUES = 1000
 _CLIMATE_PRESET_CODES = {"cooler": "05", "normal": "04", "hotter": "03"}
 # -1 stands for "not specified", as in the app.
 _CLIMATE_DURATIONS = {"10": 10, "20": 20, "30": 30, "not specified": -1}
@@ -681,12 +693,15 @@ class UIConfiguration:
         The list starts at the minimum and adds the step while the value
         doesn't exceed the maximum, so the maximum is included only if the
         steps reach it. A limit the vehicle doesn't report counts as 0, and a
-        step of 0 gives only the minimum.
+        step of 0, or one that would give more than 1000 values, gives only
+        the minimum.
         """
         low = self.climate_temp_min or 0.0
         high = self.climate_temp_max or 0.0
         step = self.climate_temp_step or 0.0
-        if step == 0:
+        # A step that can't advance, or would give an absurd number of
+        # values, counts as 0 instead of looping without end.
+        if step <= 0 or (high - low) / step > _MAX_CLIMATE_TEMPERATURE_VALUES:
             return [low]
         values = []
         value = low
@@ -1443,8 +1458,10 @@ class HondaAPI:
         if kind == "extend":
             # The app asks the car for fresh data after an extension. A
             # failure here doesn't undo the extension.
+            # The refresh isn't awaited: callers own every wait, and its
+            # result changes nothing here.
             try:
-                self.wait_for_command(self.refresh_dashboard(vin))
+                self.refresh_dashboard(vin)
             except Exception:  # noqa: BLE001 - the app ignores any failure here
                 logger.warning("Dashboard refresh after climate extension failed", exc_info=True)
         if kind == "stop":
@@ -1673,7 +1690,7 @@ class HondaAPI:
             body["acDurationSetting"] = str(new_duration)
         body["temperature"] = new_temperature
         body["temperatureMode"] = "specific" if specific else "simple"
-        return self._remote_command("remote-climate-settings", vin, **body)
+        return _require_command_id(self._remote_command("remote-climate-settings", vin, **body))
 
     def remote_climate_start(self, vin: str, temperature: float | None = None,
                              defrost: bool | None = None) -> str:
@@ -1943,10 +1960,10 @@ class HondaAPI:
             }
             for entry in schedule
         ]
-        return self._async_put_command(
+        return _require_command_id(self._async_put_command(
             "/tsp/remote-climate-schedule",
             {"vin": vin, "acTimerSettings": settings},
-        )
+        ))
 
     # -- Geofence --
 
@@ -2167,7 +2184,7 @@ class EVStatus:
     charge_limit_away: int = 0
     climate_active: bool | None = False
     cabin_temp: int | None = None
-    interior_temp: float | None = None
+    interior_temp: int | None = None
     odometer: int = 0
     latitude: float = 0.0
     longitude: float = 0.0
@@ -2331,7 +2348,7 @@ def parse_ev_status(dashboard: dict) -> EVStatus:
         charge_limit_away=_safe_int(ev.get("chargeLimitAway", 0)),
         climate_active=_optional_bool(climate_status.get("isActive")),
         cabin_temp=_safe_optional_int(dashboard.get("temperature", {}).get("cabin", {}).get("value")),
-        interior_temp=_safe_optional_float(ev.get("intTemp")),
+        interior_temp=_safe_optional_int(ev.get("intTemp")),
         odometer=_safe_int(dashboard.get("odometer", {}).get("value", 0)),
         latitude=_dms_to_decimal(coord.get("latitude", "")),
         longitude=_dms_to_decimal(coord.get("longitude", "")),

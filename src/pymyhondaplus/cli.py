@@ -103,8 +103,6 @@ def _format_watch_fields(ev, fields: dict, prev=None, t=None) -> str:
         if prev is not None and prev.get(key) == val:
             continue
         val = _translate_field(key, val, t)
-        if key == "interior_temp":
-            val = _number_text(val)
         parts.append(f"{label}: {val}{suffix.format_map(units)}")
     return "  ".join(parts)
 
@@ -124,6 +122,8 @@ def _translate_field(key, val, t):
         tkey = IG_STATUS_MAP.get(val)
         return t(tkey, raw=val) if tkey else val
     if key == "climate_active":
+        if val is None:
+            return t("unknown")
         return t("on") if val else t("off")
     if key == "doors_locked":
         return t("locked") if val else t("unlocked")
@@ -439,14 +439,7 @@ def _handle_find_car_command(api: HondaAPI, vin: str, args: argparse.Namespace) 
 
 def _temp_text(value, unit: str, t) -> str:
     """Format a temperature reading, or the translated unknown label when it's missing."""
-    return t("unknown") if value is None else f"{_number_text(value)} {unit}"
-
-
-def _number_text(value):
-    """Show a whole float without its trailing ".0" (9.0 as 9)."""
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return value
+    return t("unknown") if value is None else f"{value} {unit}"
 
 
 def _defrost_text(value, t) -> str:
