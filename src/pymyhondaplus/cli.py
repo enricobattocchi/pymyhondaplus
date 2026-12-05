@@ -122,6 +122,8 @@ def _translate_field(key, val, t):
         tkey = IG_STATUS_MAP.get(val)
         return t(tkey, raw=val) if tkey else val
     if key == "climate_active":
+        if val is None:
+            return t("unknown")
         return t("on") if val else t("off")
     if key == "doors_locked":
         return t("locked") if val else t("unlocked")
@@ -295,7 +297,7 @@ def _handle_status_command(api: HondaAPI, vin: str, args: argparse.Namespace) ->
         try:
             while True:
                 dashboard = _get_dashboard(api, vin, fresh=args.fresh, json_mode=args.json)
-                ev = parse_ev_status(dashboard)
+                ev = api.get_ev_status(vin, dashboard)
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if args.json:
                     print(json.dumps(dataclasses.asdict(ev)), flush=True)
@@ -314,7 +316,7 @@ def _handle_status_command(api: HondaAPI, vin: str, args: argparse.Namespace) ->
         print(json.dumps(dashboard, indent=2))
         return 0
 
-    ev = parse_ev_status(dashboard)
+    ev = api.get_ev_status(vin, dashboard)
     t = get_translator()
     du = ev['distance_unit']
     su = ev['speed_unit']
@@ -342,7 +344,7 @@ def _handle_status_command(api: HondaAPI, vin: str, args: argparse.Namespace) ->
         (t("coordinates_label"), f"{ev['latitude']:.6f}, {ev['longitude']:.6f}"),
         (t("charge_limit_label"), f"{ev['charge_limit_home']}% ({home}) / {ev['charge_limit_away']}% ({away})"),
         (t("climate_label"), _translate_field('climate_active', ev['climate_active'], t)),
-        *_target_temp_rows(ev, t),
+        *_target_temp_rows(ev, t, _vehicle_ui_config(api, vin)),
         (t("cabin_temp_label"), _temp_text(ev['cabin_temp'], tu, t)),
         (t("interior_temp_label"), _temp_text(ev['interior_temp'], tu, t)),
         (t("odometer_label"), f"{ev['odometer']} {du}"),
@@ -444,58 +446,113 @@ def _defrost_text(value, t) -> str:
     """Format the auto defrost setting, or the translated unknown label when it's missing."""
     if value is None:
         return t("unknown")
-    return "on" if value else "off"
+    return t("climate_defrost_on") if value else t("climate_defrost_off")
 
 
-def _target_temp_rows(ev, t) -> list[tuple[str, str]]:
-    """Return the target temperature row on vehicles that report a value in degrees."""
-    target = ev.get("climate_target_temp")
-    return [] if target is None else [(t("target_temp_label"), f"{target} °C")]
+def _vehicle_ui_config(api: HondaAPI, vin: str):
+    """Return the stored UI configuration for vin, or None."""
+    for vehicle in api.tokens.vehicles:
+        if vehicle["vin"] == vin:
+            return getattr(vehicle, "ui_config", None)
+    return None
 
 
-def _default_climate_temperature(api: HondaAPI, vin: str, args: argparse.Namespace) -> float | None:
-    """Return the temperature to use when the user doesn't choose one.
+def _uses_specific_temperature(api: HondaAPI, vin: str) -> bool:
+    """Return whether the stored vehicle sets climate in degrees instead of presets."""
+    for vehicle in api.tokens.vehicles:
+        if vehicle["vin"] == vin:
+            capabilities = getattr(vehicle, "capabilities", None)
+            return bool(getattr(capabilities, "specific_temperature", False))
+    return False
 
-    Vehicles with numeric climate control use the target they report, then
-    their default. Other vehicles return None and keep their configured settings.
+
+def _climate_preset_text(preset: str, t) -> str:
+    """Return the climate preset (cooler, normal, hotter) in the app's words."""
+    if preset in ("cooler", "normal", "hotter"):
+        return t(f"climate_preset_{preset}")
+    return t("unknown")
+
+
+def _climate_setting_rows(api: HondaAPI, vin: str, ev, t) -> list[tuple[str, str]]:
+    """Return the temperature in degrees or the preset, as the app's settings screen does.
+
+    The app chooses by the vehicle's capability, not by what the dashboard
+    reports.
     """
-    vehicle = next((v for v in api.tokens.vehicles if v["vin"] == vin), None)
-    if vehicle is None or not hasattr(vehicle, "capabilities") or not vehicle.capabilities.specific_temperature:
-        return None
-    ev = parse_ev_status(_get_dashboard(api, vin, fresh=args.fresh, json_mode=args.json))
-    temperature = ev.get("climate_target_temp")
-    if temperature is None:
-        config = api._climate_ui_config(vin)
-        temperature = None if config is None else config.climate_temp_default
-    if temperature is None:
-        raise ValueError("No target temperature available for this vehicle, use --temperature")
-    return temperature
+    if not _uses_specific_temperature(api, vin):
+        return [(t("climate_preset_label"), _climate_preset_text(ev['climate_temp'], t))]
+    rows = _target_temp_rows(ev, t, _vehicle_ui_config(api, vin))
+    return rows or [(t("target_temp_label"), t("unknown"))]
+
+
+def _target_temp_rows(ev, t, ui_config=None) -> list[tuple[str, str]]:
+    """Return the target temperature row on vehicles that report a value in degrees.
+
+    Like the app, a value at the minimum or maximum shows "Lo" or "Hi"; the
+    CLI adds the value in brackets.
+    """
+    target = ev.get("climate_target_temp")
+    if target is None:
+        return []
+    text = f"{target} °C"
+    limit = None if ui_config is None else ui_config.climate_temperature_limit(target)
+    if limit is not None:
+        text = f"{t('temp_' + limit)} ({text})"
+    return [(t("target_temp_label"), text)]
 
 
 def _handle_climate_start_command(api: HondaAPI, vin: str, args: argparse.Namespace) -> int:
-    """Handle the climate-start command."""
-    temperature = args.temperature
-    if temperature is None:
-        temperature = _default_climate_temperature(api, vin, args)
-    label = get_translator()("cmd_climate_start")
+    """Handle the climate-start command.
+
+    Values the user doesn't give are left to the library, which takes them
+    from the dashboard as the app does.
+    """
+    t = get_translator()
+    label = t("cmd_climate_start")
     details = []
-    if temperature is not None:
-        details.append(f"{temperature} °C")
-    if not args.defrost:
-        details.append("defrost=off")
+    if args.temperature is not None:
+        details.append(f"{args.temperature} °C")
+    if args.defrost is not None:
+        details.append(f"{t('defrost_label')}: {_defrost_text(args.defrost, t)}")
     if details:
         label = f"{label} ({', '.join(details)})"
     return _wait_command(
         api, args.timeout,
-        api.remote_climate_start(vin, temperature=temperature, defrost=args.defrost),
+        api.remote_climate_start(vin, temperature=args.temperature, defrost=args.defrost),
         label,
     )
+
+
+def _wait_unless_unchanged(api: HondaAPI, timeout: int, cmd_id: str, label: str) -> int:
+    """Wait for a command, or report that there was nothing to send."""
+    if not cmd_id:
+        print(f"{label}: {get_translator()('cmd_no_change')}")
+        return 0
+    return _wait_command(api, timeout, cmd_id, label)
+
+
+def _handle_climate_extend_command(api: HondaAPI, vin: str, args: argparse.Namespace) -> int:
+    """Handle the climate-extend command."""
+    return _wait_command(
+        api, args.timeout,
+        api.remote_climate_extend(vin, args.minutes),
+        f"{get_translator()('cmd_climate_extend')} (+{args.minutes} {get_translator()('mins')})",
+    )
+
+
+def _duration_text(value, t) -> str:
+    """Format a climate duration: minutes, "not specified" (-1), or unknown (None)."""
+    if value is None:
+        return t("unknown")
+    if value == -1:
+        return t("not_specified")
+    return f"{value} {t('mins')}"
 
 
 def _handle_climate_settings_command(api: HondaAPI, vin: str, args: argparse.Namespace) -> int:
     """Handle the climate-settings command, preserving current CLI behavior."""
     dashboard = _get_dashboard(api, vin, fresh=args.fresh, json_mode=args.json)
-    ev = parse_ev_status(dashboard)
+    ev = api.get_ev_status(vin, dashboard)
     if args.json:
         print(json.dumps({
             "active": ev["climate_active"],
@@ -513,12 +570,11 @@ def _handle_climate_settings_command(api: HondaAPI, vin: str, args: argparse.Nam
     tu = TEMP_UNIT_MAP.get(ev['temp_unit'], ev['temp_unit'])
     rows = [
         (t("climate_label"), _translate_field('climate_active', ev['climate_active'], t)),
-        ("Temperature", ev['climate_temp']),
-        *_target_temp_rows(ev, t),
-        ("Duration", f"{ev['climate_duration']} {t('mins')}"),
+        *_climate_setting_rows(api, vin, ev, t),
+        (t("climate_duration_label"), _duration_text(ev['climate_duration'], t)),
         (t("defrost_label"), _defrost_text(ev['climate_defrost'], t)),
-        ("Cabin", _temp_text(ev['cabin_temp'], tu, t)),
-        ("Interior", _temp_text(ev['interior_temp'], tu, t)),
+        (t("climate_current_temp_label"), _temp_text(ev['cabin_temp'], tu, t)),
+        (t("interior_temp_label"), _temp_text(ev['interior_temp'], tu, t)),
     ]
     w = max(len(label) for label, _ in rows)
     for label, value in rows:
@@ -527,12 +583,28 @@ def _handle_climate_settings_command(api: HondaAPI, vin: str, args: argparse.Nam
 
 
 def _handle_climate_settings_set_command(api: HondaAPI, vin: str, args: argparse.Namespace) -> int:
-    """Handle the climate-settings-set command, preserving current CLI behavior."""
-    return _wait_command(
+    """Handle the climate-settings-set command.
+
+    Settings the user doesn't give keep the values the dashboard reports.
+    """
+    t = get_translator()
+    details = []
+    if args.temp is not None:
+        details.append(_climate_preset_text(args.temp, t))
+    if args.temperature is not None:
+        details.append(f"{args.temperature} °C")
+    if args.duration is not None:
+        details.append(_duration_text(args.duration, t))
+    if args.defrost is not None:
+        details.append(f"{t('defrost_label')}: {_defrost_text(args.defrost, t)}")
+    label = t("cmd_climate_settings")
+    if details:
+        label = f"{label} ({', '.join(details)})"
+    return _wait_unless_unchanged(
         api, args.timeout,
         api.set_climate_settings(vin, temp=args.temp, duration=args.duration,
-                              defrost=args.defrost),
-        f"{get_translator()('cmd_climate_settings')} ({args.temp}, {args.duration}min, defrost={'on' if args.defrost else 'off'})",
+                                 defrost=args.defrost, temperature=args.temperature),
+        label,
     )
 
 
@@ -593,14 +665,15 @@ def _handle_climate_schedule_command(api: HondaAPI, vin: str, args: argparse.Nam
         print(json.dumps(schedule, indent=2))
         return 0
 
+    t = get_translator()
     has_rules = False
     for i, rule in enumerate(schedule, 1):
         if rule["enabled"]:
             has_rules = True
-            days = ",".join(rule["days"])
-            print(f"Slot {i}: {days}  {rule['start_time']}")
+            days = ",".join(t(f"day_{day}", raw=day) for day in rule["days"])
+            print(f"{t('climate_schedule_heading').format(number=i)}: {days}  {rule['start_time']}")
     if not has_rules:
-        print("No climate schedule set.")
+        print(t("climate_schedule_empty"))
     return 0
 
 
@@ -654,23 +727,15 @@ def _handle_charge_schedule_clear_command(api: HondaAPI, vin: str, args: argpars
 
 
 def _handle_climate_schedule_set_command(api: HondaAPI, vin: str, args: argparse.Namespace, vehicle_info: dict | None) -> int:
-    """Handle the climate-schedule-set command, preserving current CLI behavior."""
+    """Handle the climate-schedule-set command; the other slots stay as they are."""
     try:
-        current = api.get_climate_schedule(vin)
-        rules = []
-        for i in range(7):
-            if i < len(current):
-                rules.append(current[i])
-            else:
-                rules.append({"enabled": False})
-
-        idx = args.slot - 1
-        rules[idx] = {
+        rules: list[dict] = [{} for _ in range(args.slot - 1)]
+        rules.append({
             "enabled": True,
             "days": args.days,
             "start_time": args.start,
-        }
-        return _wait_command(
+        })
+        return _wait_unless_unchanged(
             api, args.timeout,
             api.set_climate_schedule(vin, rules),
             f"{get_translator()('cmd_climate_schedule')} {args.slot}",
@@ -680,9 +745,9 @@ def _handle_climate_schedule_set_command(api: HondaAPI, vin: str, args: argparse
 
 
 def _handle_climate_schedule_clear_command(api: HondaAPI, vin: str, args: argparse.Namespace, vehicle_info: dict | None) -> int:
-    """Handle the climate-schedule-clear command, preserving current CLI behavior."""
+    """Handle the climate-schedule-clear command: turn every slot off."""
     try:
-        return _wait_command(
+        return _wait_unless_unchanged(
             api, args.timeout,
             api.set_climate_schedule(vin, []),
             get_translator()("cmd_climate_schedule_clear"),
@@ -896,7 +961,7 @@ def _handle_agreement_accept_command(api: HondaAPI, args: argparse.Namespace) ->
 
 CONFIRM_COMMANDS = frozenset({
     "lock", "unlock", "horn",
-    "climate-start", "climate-stop", "climate-settings-set",
+    "climate-start", "climate-stop", "climate-extend", "climate-settings-set",
     "climate-schedule-set", "climate-schedule-clear",
     "charge-start", "charge-stop", "charge-limit",
     "charge-schedule-set", "charge-schedule-clear",
@@ -1046,22 +1111,32 @@ vehicle selection (only needed with multiple vehicles):
                                           help="Start climate control")
     climate_start.add_argument("--temperature", type=float,
                                help="Target temperature in degrees Celsius, on vehicles with numeric climate control "
-                                    "(default: the target the vehicle reports, then its default)")
-    climate_start.add_argument("--defrost", default=True,
+                                    "(default: as the My Honda+ app chooses it)")
+    climate_start.add_argument("--defrost", default=None,
                                action=argparse.BooleanOptionalAction,
-                               help="Auto defrost (default: on, use --no-defrost to disable)")
+                               help="Auto defrost (default: the saved setting)")
+
+    climate_extend = subparsers.add_parser("climate-extend", parents=[_common, _yes],
+                                           help="Extend running climate control")
+    climate_extend.add_argument("--minutes", type=int, required=True, choices=[10, 20],
+                                help="Minutes to add (10 or 20)")
 
     subparsers.add_parser("climate-settings", parents=[_common], help="Show current climate settings")
 
     climate_set = subparsers.add_parser("climate-settings-set", parents=[_common, _yes],
                                          help="Configure climate settings")
-    climate_set.add_argument("--temp", default="normal",
-                              choices=["cooler", "normal", "hotter"])
-    climate_set.add_argument("--duration", type=int, default=30,
-                              choices=[10, 20, 30])
-    climate_set.add_argument("--defrost", default=True,
+    climate_set.add_argument("--temp", default=None,
+                              choices=["cooler", "normal", "hotter"],
+                              help="Preset, on vehicles without numeric climate control (default: unchanged)")
+    climate_set.add_argument("--temperature", type=float,
+                              help="Target temperature in degrees Celsius, on vehicles with numeric "
+                                   "climate control (default: unchanged)")
+    climate_set.add_argument("--duration", type=int, default=None,
+                              choices=[10, 20, 30],
+                              help="Duration in minutes (default: unchanged)")
+    climate_set.add_argument("--defrost", default=None,
                               action=argparse.BooleanOptionalAction,
-                              help="Auto defrost (default: on, use --no-defrost to disable)")
+                              help="Auto defrost (default: unchanged)")
 
     charge_limit = subparsers.add_parser("charge-limit", parents=[_common, _yes], help="Set charge limits")
     charge_limit.add_argument("--home", type=int, default=80,
@@ -1480,6 +1555,9 @@ def _run_main(args: argparse.Namespace, storage) -> int:
 
     elif args.command == "climate-stop":
         return _wait_command(api, args.timeout, api.remote_climate_stop(vin), t("cmd_climate_stop"))
+
+    elif args.command == "climate-extend":
+        return _handle_climate_extend_command(api, vin, args)
 
     elif args.command == "climate-settings":
         return _handle_climate_settings_command(api, vin, args)

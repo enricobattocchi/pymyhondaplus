@@ -70,8 +70,8 @@ class TestCapabilityCheckBlocks:
             api.remote_climate_stop("VIN123")
 
     def test_climate_settings_blocked(self):
-        api = _make_api_with_vehicle(remote_climate=False)
-        with pytest.raises(ValueError, match="remote_climate"):
+        api = _make_api_with_vehicle(remote_climate=False, climate_schedule=False)
+        with pytest.raises(ValueError, match="remote_climate or climate_schedule"):
             api.set_climate_settings("VIN123")
 
     def test_remote_charge_start_blocked(self):
@@ -146,60 +146,21 @@ class TestCapabilityCheckWithoutVehicles:
             api.remote_lock("UNKNOWN_VIN")
 
 
-def _make_climate_api(ui_config=None, **cap_overrides):
+def _make_climate_api(ui_config=None, dashboard=None, **cap_overrides):
     """Create a HondaAPI whose only vehicle supports remote climate."""
     api = _make_api_with_vehicle(remote_climate=True, **cap_overrides)
     if ui_config is not None:
         api.tokens.vehicles[0].ui_config = ui_config
     api._remote_command = MagicMock(return_value="cmd-1")
     api.get_vehicles = MagicMock(return_value=list(api.tokens.vehicles))
+    api._fetch_dashboard_cached = MagicMock(return_value=dashboard or {"evStatus": {}})
     return api
 
 
 RANGE_16_TO_30 = UIConfiguration(climate_temp_min=16.0, climate_temp_max=30.0, climate_temp_step=0.5)
 
 
-class TestRemoteClimateStart:
-    def test_default_payload_is_unchanged(self):
-        api = _make_climate_api()
-        assert api.remote_climate_start("VIN123") == "cmd-1"
-        api._remote_command.assert_called_once_with(
-            "remote-climate", "VIN123",
-            command="start",
-            temperatureMode="specific",
-            temperature=0,
-            autoDefrosterSetting="autoOn",
-        )
-
-    def test_default_payload_is_unchanged_with_specific_temperature(self):
-        api = _make_climate_api(RANGE_16_TO_30, specific_temperature=True)
-        api.remote_climate_start("VIN123")
-        assert api._remote_command.call_args.kwargs["temperature"] == 0
-
-    def test_temperature_and_defrost_payload(self):
-        api = _make_climate_api(RANGE_16_TO_30, specific_temperature=True)
-        api.remote_climate_start("VIN123", temperature=21.5, defrost=False)
-        api._remote_command.assert_called_once_with(
-            "remote-climate", "VIN123",
-            command="start",
-            temperatureMode="specific",
-            temperature=21.5,
-            autoDefrosterSetting="autoOff",
-        )
-
-    def test_defrost_off_without_temperature(self):
-        api = _make_climate_api()
-        api.remote_climate_start("VIN123", defrost=False)
-        kwargs = api._remote_command.call_args.kwargs
-        assert kwargs["temperature"] == 0
-        assert kwargs["autoDefrosterSetting"] == "autoOff"
-
-    def test_temperature_requires_capability(self):
-        api = _make_climate_api(RANGE_16_TO_30, specific_temperature=False)
-        with pytest.raises(ValueError, match="specific_temperature"):
-            api.remote_climate_start("VIN123", temperature=21.5)
-        api._remote_command.assert_not_called()
-
+class TestRemoteClimateStartTemperature:
     @pytest.mark.parametrize("temperature", [16, 16.0, 16.5, 21.5, 30, 30.0])
     def test_accepts_values_in_vehicle_range(self, temperature):
         api = _make_climate_api(RANGE_16_TO_30, specific_temperature=True)
@@ -213,28 +174,6 @@ class TestRemoteClimateStart:
             api.remote_climate_start("VIN123", temperature=temperature)
         api._remote_command.assert_not_called()
 
-    def test_limits_follow_the_vehicle(self):
-        ui_config = UIConfiguration(climate_temp_min=10.0, climate_temp_max=12.0, climate_temp_step=1.0)
-        api = _make_climate_api(ui_config, specific_temperature=True)
-        api.remote_climate_start("VIN123", temperature=11)
-        with pytest.raises(ValueError, match="between 10.0 and 12.0"):
-            api.remote_climate_start("VIN123", temperature=21.5)
-        with pytest.raises(ValueError, match="multiple of 1.0"):
-            api.remote_climate_start("VIN123", temperature=10.5)
-
-    @pytest.mark.parametrize(
-        "config, temperature, message",
-        [
-            (UIConfiguration(climate_temp_min=16.0), 15.5, "at least 16.0"),
-            (UIConfiguration(climate_temp_max=30.0), 30.5, "at most 30.0"),
-        ],
-    )
-    def test_single_temperature_limit_error(self, config, temperature, message):
-        api = _make_climate_api(config, specific_temperature=True)
-        with pytest.raises(ValueError, match=message):
-            api.remote_climate_start("VIN123", temperature=temperature)
-        api._remote_command.assert_not_called()
-
     @pytest.mark.parametrize("temperature", [True, "21.5", float("nan"), float("inf")])
     def test_rejects_non_numeric_values(self, temperature):
         api = _make_climate_api(RANGE_16_TO_30, specific_temperature=True)
@@ -242,16 +181,25 @@ class TestRemoteClimateStart:
             api.remote_climate_start("VIN123", temperature=temperature)
         api._remote_command.assert_not_called()
 
-    def test_sends_temperature_when_vehicle_reports_no_range(self):
+    def test_vehicle_without_range_offers_only_zero(self):
         api = _make_climate_api(specific_temperature=True)
-        api.remote_climate_start("VIN123", temperature=21.3)
-        assert api._remote_command.call_args.kwargs["temperature"] == 21.3
+        api.remote_climate_start("VIN123", temperature=0)
+        assert api._remote_command.call_args.kwargs["temperature"] == 0
+        with pytest.raises(ValueError, match="temperature must be"):
+            api.remote_climate_start("VIN123", temperature=21.3)
 
-    def test_sends_temperature_for_unknown_vehicle(self):
+    def test_unknown_vehicle_offers_only_zero(self):
         api = _make_api_without_vehicles()
         api._remote_command = MagicMock(return_value="cmd-1")
-        api.remote_climate_start("VIN123", temperature=21.5)
-        assert api._remote_command.call_args.kwargs["temperature"] == 21.5
+        api._fetch_dashboard_cached = MagicMock(return_value={})
+        with pytest.raises(ValueError, match="temperature must be"):
+            api.remote_climate_start("VIN123", temperature=21.5)
+        api._remote_command.assert_not_called()
+
+    def test_rejects_non_bool_defrost(self):
+        api = _make_climate_api()
+        with pytest.raises(ValueError, match="defrost"):
+            api.remote_climate_start("VIN123", defrost="on")
 
 
 class TestStoredVehicleWithoutClimateRange:
@@ -268,7 +216,7 @@ class TestStoredVehicleWithoutClimateRange:
     def test_rereads_saves_and_validates(self):
         api = self._make_api()
         api.get_vehicles.return_value = [self._fresh_vehicle()]
-        with pytest.raises(ValueError, match="between 16.0 and 30.0"):
+        with pytest.raises(ValueError, match="up to 30.0"):
             api.remote_climate_start("VIN123", temperature=40)
         api._remote_command.assert_not_called()
         assert api.tokens.vehicles[0].ui_config.climate_temp_min == 16.0
@@ -281,7 +229,7 @@ class TestStoredVehicleWithoutClimateRange:
                     capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=True)),
             Vehicle(vin="VIN456", name="Other"),
         ]
-        api.remote_climate_start("VIN123", temperature=21.5)
+        api.remote_climate_start("VIN123", temperature=0)
         assert api._climate_config_refreshed == {"VIN123", "VIN456"}
 
     def test_rereads_once_when_vehicle_reports_no_range(self):
@@ -290,8 +238,8 @@ class TestStoredVehicleWithoutClimateRange:
             Vehicle(vin="VIN123", name="Test",
                     capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=True)),
         ]
-        api.remote_climate_start("VIN123", temperature=21.5)
-        api.remote_climate_start("VIN123", temperature=21.5)
+        api.remote_climate_start("VIN123", temperature=0)
+        api.remote_climate_start("VIN123", temperature=0)
         api.get_vehicles.assert_called_once()
         assert api._remote_command.call_count == 2
 
@@ -313,7 +261,7 @@ class TestStoredVehicleWithoutClimateRange:
         api.get_vehicles.side_effect = [HondaAPIError(500, "boom"), [self._fresh_vehicle()]]
         with pytest.raises(HondaAPIError, match="boom"):
             api.remote_climate_start("VIN123", temperature=21.5)
-        with pytest.raises(ValueError, match="between 16.0 and 30.0"):
+        with pytest.raises(ValueError, match="up to 30.0"):
             api.remote_climate_start("VIN123", temperature=40)
         assert api.get_vehicles.call_count == 2
         api._remote_command.assert_not_called()
@@ -334,27 +282,18 @@ class TestStoredVehicleWithoutClimateRange:
         assert api.tokens.vehicles == original
         api._remote_command.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "temperature, message",
-        [
-            (0, "above zero"),
-            (-1.0, "above zero"),
-            (True, "must be a number"),
-            ("21.5", "must be a number"),
-            (float("nan"), "must be a number"),
-            (float("inf"), "must be a number"),
-        ],
-    )
-    def test_invalid_value_stops_before_reread(self, temperature, message):
+    @pytest.mark.parametrize("temperature", [True, "21.5", float("nan"), float("inf")])
+    def test_invalid_value_stops_before_reread(self, temperature):
         api = self._make_api()
         api.get_vehicles.side_effect = HondaAuthError(401, "expired")
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match="must be a number"):
             api.remote_climate_start("VIN123", temperature=temperature)
         api.get_vehicles.assert_not_called()
         api._remote_command.assert_not_called()
 
-    def test_no_reread_without_temperature(self):
+    def test_no_reread_when_the_dashboard_reports_a_temperature(self):
         api = self._make_api()
+        api._fetch_dashboard_cached.return_value = {"evStatus": {"acTempCelsiusVal": 21.5}}
         api.remote_climate_start("VIN123")
         api.get_vehicles.assert_not_called()
 
@@ -367,11 +306,10 @@ class TestValidateClimateTemperature:
     @pytest.mark.parametrize(
         "temperature, message",
         [
-            (15.5, "between 16.0 and 30.0"),
-            (30.5, "between 16.0 and 30.0"),
-            (21.25, "multiple of 0.5"),
-            (0, "above zero"),
-            (-1.0, "above zero"),
+            (15.5, "16.0 plus a multiple of 0.5, up to 30.0"),
+            (30.5, "16.0 plus a multiple of 0.5, up to 30.0"),
+            (21.25, "16.0 plus a multiple of 0.5, up to 30.0"),
+            (0, "16.0 plus a multiple of 0.5, up to 30.0"),
             (True, "must be a number"),
             ("21.5", "must be a number"),
             (float("nan"), "must be a number"),
@@ -382,14 +320,14 @@ class TestValidateClimateTemperature:
         with pytest.raises(ValueError, match=message):
             RANGE_16_TO_30.validate_climate_temperature(temperature)
 
-    def test_without_limits_checks_only_the_value(self):
-        UIConfiguration().validate_climate_temperature(21.3)
-        with pytest.raises(ValueError, match="above zero"):
-            UIConfiguration().validate_climate_temperature(0)
+    def test_values_follow_the_app_picker(self):
+        assert RANGE_16_TO_30.climate_temperature_values()[:3] == [16.0, 16.5, 17.0]
+        assert RANGE_16_TO_30.climate_temperature_values()[-1] == 30.0
+        assert UIConfiguration().climate_temperature_values() == [0.0]
+        assert UIConfiguration(climate_temp_min=18.0, climate_temp_max=20.0).climate_temperature_values() == [18.0]
+        assert UIConfiguration(climate_temp_min=20.0, climate_temp_max=18.0,
+                               climate_temp_step=0.5).climate_temperature_values() == []
 
-    def test_start_rejects_zero_without_stored_vehicles(self):
-        api = _make_climate_api()
-        api.tokens.vehicles = []
-        with pytest.raises(ValueError, match="above zero"):
-            api.remote_climate_start("VIN123", temperature=0)
-        api._remote_command.assert_not_called()
+    def test_steps_that_drift_still_match(self):
+        config = UIConfiguration(climate_temp_min=15.0, climate_temp_max=16.0, climate_temp_step=0.1)
+        config.validate_climate_temperature(15.3)
