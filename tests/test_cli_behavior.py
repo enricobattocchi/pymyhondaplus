@@ -289,23 +289,6 @@ def test_climate_settings_json_includes_target_temp(monkeypatch, capsys):
     assert '"target_temp": 21.5' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("target, shown", [(21.5, True), (None, False)])
-def test_climate_settings_shows_target_temp_when_reported(monkeypatch, capsys, target, shown):
-    monkeypatch.setenv("LANG", "en_US.UTF-8")
-    monkeypatch.delenv("LC_ALL", raising=False)
-    _patch_common(monkeypatch, _FakeAPI([
-        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
-    ], default_vin="VIN123"))
-    monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
-    monkeypatch.setattr(cli, "parse_ev_status",
-                        lambda dashboard: _climate_settings_ev(climate_target_temp=target))
-
-    assert cli.main() == 0
-    out = capsys.readouterr().out
-    assert ("Target temperature:" in out) is shown
-    assert ("21.5 °C" in out) is shown
-
-
 @pytest.mark.parametrize("defrost, shown", [(True, "On"), (False, "Off"), (None, "Unknown")])
 def test_climate_settings_shows_defrost(monkeypatch, capsys, defrost, shown):
     monkeypatch.setenv("LANG", "en_US.UTF-8")
@@ -1104,9 +1087,9 @@ def test_target_temperature_shows_lo_hi_and_value(monkeypatch, capsys, command, 
 def test_target_temperature_without_stored_range_shows_only_the_value(monkeypatch, capsys):
     monkeypatch.setenv("LANG", "en_US.UTF-8")
     monkeypatch.delenv("LC_ALL", raising=False)
-    _patch_common(monkeypatch, _FakeAPI([
-        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
-    ], default_vin="VIN123"))
+    vehicle = Vehicle(vin="VIN123", name="CR-V",
+                      capabilities=VehicleCapabilities(remote_climate=True, specific_temperature=True))
+    _patch_common(monkeypatch, _FakeAPI([vehicle], default_vin="VIN123"))
     monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
     monkeypatch.setattr(cli, "parse_ev_status",
                         lambda dashboard: _climate_settings_ev(climate_target_temp=16.0))
@@ -1116,12 +1099,11 @@ def test_target_temperature_without_stored_range_shows_only_the_value(monkeypatc
     assert line.endswith(" 16.0 °C")
 
 
-def _climate_settings_lines(monkeypatch, capsys, lang, **overrides):
+def _climate_settings_lines(monkeypatch, capsys, lang, numeric=False, **overrides):
     monkeypatch.setenv("LANG", lang)
     monkeypatch.delenv("LC_ALL", raising=False)
-    _patch_common(monkeypatch, _FakeAPI([
-        {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"},
-    ], default_vin="VIN123"))
+    vehicle = _numeric_vehicle() if numeric else {"vin": "VIN123", "name": "CR-V", "plate": "", "fuel_type": "X"}
+    _patch_common(monkeypatch, _FakeAPI([vehicle], default_vin="VIN123"))
     monkeypatch.setattr(cli.sys, "argv", ["pymyhondaplus", "climate-settings"])
     monkeypatch.setattr(cli, "parse_ev_status",
                         lambda dashboard: _climate_settings_ev(**overrides))
@@ -1155,15 +1137,31 @@ def test_climate_settings_shows_defrost_in_italian(monkeypatch, capsys):
     assert "Sbrinamento automatico: Off" in lines
 
 
-def test_climate_settings_hides_the_preset_on_numeric_vehicles(monkeypatch, capsys):
-    lines = _climate_settings_lines(monkeypatch, capsys, "de_DE.UTF-8",
+@pytest.mark.parametrize("preset, target, shown", [
+    ("unknown", 21.0, "21.0 °C"),
+    ("normal", 21.0, "21.0 °C"),
+    ("unknown", None, "Unknown"),
+])
+def test_climate_settings_shows_only_the_temperature_on_numeric_vehicles(monkeypatch, capsys,
+                                                                          preset, target, shown):
+    lines = _climate_settings_lines(monkeypatch, capsys, "en_US.UTF-8", numeric=True,
+                                    climate_temp=preset, climate_target_temp=target)
+    assert f"Target temperature: {shown}" in lines
+    assert not any(line.startswith("Target climate") for line in lines)
+
+
+def test_climate_settings_hides_the_preset_in_german(monkeypatch, capsys):
+    lines = _climate_settings_lines(monkeypatch, capsys, "de_DE.UTF-8", numeric=True,
                                     climate_temp="unknown", climate_target_temp=21.0)
     assert [line for line in lines if line.startswith("Solltemperatur")] == ["Solltemperatur: 21.0 °C"]
 
 
-def test_climate_settings_keeps_an_unknown_preset_without_a_target_temperature(monkeypatch, capsys):
-    lines = _climate_settings_lines(monkeypatch, capsys, "en_US.UTF-8", climate_temp="unknown")
-    assert "Target climate: Unknown" in lines
+@pytest.mark.parametrize("preset, shown", [("unknown", "Unknown"), ("normal", "Normal")])
+def test_climate_settings_shows_only_the_preset_on_other_vehicles(monkeypatch, capsys, preset, shown):
+    lines = _climate_settings_lines(monkeypatch, capsys, "en_US.UTF-8",
+                                    climate_temp=preset, climate_target_temp=21.0)
+    assert f"Target climate: {shown}" in lines
+    assert not any(line.startswith("Target temperature") for line in lines)
 
 
 @pytest.mark.parametrize("lang, extra_args, label", [

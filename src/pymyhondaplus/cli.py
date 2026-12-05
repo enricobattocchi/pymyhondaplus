@@ -457,6 +457,15 @@ def _vehicle_ui_config(api: HondaAPI, vin: str):
     return None
 
 
+def _uses_specific_temperature(api: HondaAPI, vin: str) -> bool:
+    """Return whether the stored vehicle sets climate in degrees instead of presets."""
+    for vehicle in api.tokens.vehicles:
+        if vehicle["vin"] == vin:
+            capabilities = getattr(vehicle, "capabilities", None)
+            return bool(getattr(capabilities, "specific_temperature", False))
+    return False
+
+
 def _climate_preset_text(preset: str, t) -> str:
     """Return the climate preset (cooler, normal, hotter) in the app's words."""
     if preset in ("cooler", "normal", "hotter"):
@@ -464,11 +473,16 @@ def _climate_preset_text(preset: str, t) -> str:
     return t("unknown")
 
 
-def _climate_preset_rows(ev, t) -> list[tuple[str, str]]:
-    """Return the preset row, left out on vehicles that report a temperature in degrees instead."""
-    if ev['climate_temp'] not in ("cooler", "normal", "hotter") and ev.get("climate_target_temp") is not None:
-        return []
-    return [(t("climate_preset_label"), _climate_preset_text(ev['climate_temp'], t))]
+def _climate_setting_rows(api: HondaAPI, vin: str, ev, t) -> list[tuple[str, str]]:
+    """Return the temperature in degrees or the preset, as the app's settings screen does.
+
+    The app chooses by the vehicle's capability, not by what the dashboard
+    reports.
+    """
+    if not _uses_specific_temperature(api, vin):
+        return [(t("climate_preset_label"), _climate_preset_text(ev['climate_temp'], t))]
+    rows = _target_temp_rows(ev, t, _vehicle_ui_config(api, vin))
+    return rows or [(t("target_temp_label"), t("unknown"))]
 
 
 def _target_temp_rows(ev, t, ui_config=None) -> list[tuple[str, str]]:
@@ -556,8 +570,7 @@ def _handle_climate_settings_command(api: HondaAPI, vin: str, args: argparse.Nam
     tu = TEMP_UNIT_MAP.get(ev['temp_unit'], ev['temp_unit'])
     rows = [
         (t("climate_label"), _translate_field('climate_active', ev['climate_active'], t)),
-        *_climate_preset_rows(ev, t),
-        *_target_temp_rows(ev, t, _vehicle_ui_config(api, vin)),
+        *_climate_setting_rows(api, vin, ev, t),
         (t("climate_duration_label"), _duration_text(ev['climate_duration'], t)),
         (t("defrost_label"), _defrost_text(ev['climate_defrost'], t)),
         (t("climate_current_temp_label"), _temp_text(ev['cabin_temp'], tu, t)),

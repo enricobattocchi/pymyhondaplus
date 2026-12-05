@@ -848,6 +848,19 @@ class TestSetSchedule:
             "acTimerOption": {"acStartTime1": "0700"},
         }
 
+    def test_empty_list_turns_every_entry_off(self, clock):
+        api, server = self._api([_entry(days="mon,wed", time_="0700"), _entry(days="fri", time_="0900")])
+        assert api.set_climate_schedule(VIN, [])
+        settings = _schedule_bodies(server)[0]["acTimerSettings"]
+        assert [entry["acTimerCommand"] for entry in settings] == ["off"] * 7
+        assert settings[0] == {"acDayOfWeek": "mon,wed", "acTimerCommand": "off",
+                               "acTimerOption": {"acStartTime1": "0700"}}
+
+    def test_empty_list_sends_nothing_when_every_entry_is_off(self, clock):
+        api, server = self._api([_entry(command="OFF")])
+        assert api.set_climate_schedule(VIN, []) == ""
+        assert _schedule_bodies(server) == []
+
     def test_nothing_changed_sends_nothing(self, clock):
         api, server = self._api([_entry()])
         assert api.set_climate_schedule(VIN, [{"enabled": True, "days": "mon", "start_time": "0700"}]) == ""

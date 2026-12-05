@@ -1912,8 +1912,9 @@ class HondaAPI:
 
         The schedule starts from the entries the dashboard reports (see
         :func:`parse_climate_schedule`); ``rules[i]`` changes entry ``i``, and
-        entries without a rule stay as they are. The request carries every
-        entry, inactive ones with their days and time.
+        entries without a rule stay as they are. An empty list turns every
+        entry off. The request carries every entry, inactive ones with their
+        days and time.
 
         Args:
             vin: Vehicle VIN
@@ -1935,6 +1936,8 @@ class HondaAPI:
         current = parse_climate_schedule(self.get_dashboard_cached(vin))
         if len(rules) > len(current):
             raise ValueError(f"At most {len(current)} climate schedule entries")
+        if not rules:
+            rules = [{"enabled": False} for _ in current]
         schedule = [dict(entry) for entry in current]
         for index, rule in enumerate(rules):
             schedule[index] = _apply_climate_schedule_rule(current[index], rule)

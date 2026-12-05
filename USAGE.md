@@ -223,7 +223,7 @@ pymyhondaplus climate-settings-set --temperature 21.5
 
 `climate-extend` works while climate is running, when the vehicle offers that extension and allows it: some vehicles allow only one extension per session.
 
-On vehicles that report a value in degrees, `status` and `climate-settings` show the target temperature. At the vehicle's minimum or maximum they show the label the My Honda+ app uses, with the value in brackets: `Lo (16.0 °C)`, `Hi (30.0 °C)`. On those vehicles `climate-settings` shows only the temperature in degrees, without the preset row (Colder, Normal, Warmer), as the app does.
+`status` shows the target temperature when the vehicle reports one in degrees. At the vehicle's minimum or maximum it shows the label the My Honda+ app uses, with the value in brackets: `Lo (16.0 °C)`, `Hi (30.0 °C)`. Like the app, `climate-settings` shows the target temperature on vehicles with the `specific_temperature` capability and the preset (Colder, Normal, Warmer) on the others.
 
 `climate-settings` and `climate-schedule` print their labels in your language, with the My Honda+ app's wording where the app has one.
 
@@ -553,7 +553,8 @@ api.set_charge_schedule("JHMZC7840LXXXXXX", [
     {"days": "mon,tue,wed", "location": "all", "start_time": "07:00", "end_time": "08:00"},
 ])
 
-# Climate schedule: rules[i] changes slot i, an empty dict leaves it as it is.
+# Climate schedule: rules[i] changes slot i, an empty dict leaves it as it is,
+# and an empty list turns every slot off.
 # Returns "" when nothing changes; raises HondaAPIError when Honda returns no command ID.
 climate = api.get_climate_schedule("JHMZC7840LXXXXXX")
 api.set_climate_schedule("JHMZC7840LXXXXXX", [
