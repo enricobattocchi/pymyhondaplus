@@ -526,6 +526,38 @@ class TestLocalStateAfterCommand:
         fresh = api.get_dashboard_cached(VIN)
         assert api.get_ev_status(VIN, fresh).climate_active is False
 
+    def test_public_dashboard_read_clears_it(self, clock):
+        dash = dashboard(status={"isActive": False})
+        api, server = make_api(dash)
+        run(api, api.remote_climate_start(VIN))
+        api.get_dashboard(VIN)
+        assert api.get_ev_status(VIN, dash).climate_active is False
+
+    @pytest.mark.parametrize("read", [
+        lambda api: api.get_climate_schedule(VIN),
+        lambda api: api.get_charge_schedule(VIN),
+        lambda api: api.set_climate_schedule(VIN, [{}]),
+        lambda api: api.set_climate_settings(VIN, duration=30),
+    ])
+    def test_reads_inside_other_methods_keep_it(self, clock, read):
+        dash = dashboard(status={"isActive": False})
+        api, server = make_api(dash)
+        run(api, api.remote_climate_start(VIN))
+        read(api)
+        assert api.get_ev_status(VIN, dash).climate_active is True
+
+    def test_extension_after_start_uses_it(self, clock):
+        options = [{"extensionTimeInMinutes": 10, "state": "enabled"}]
+        api, server = make_api(dashboard(status={"isActive": False}, control={"extensionOptions": options}))
+        run(api, api.remote_climate_start(VIN))
+        assert api.remote_climate_extend(VIN, 10)
+
+    def test_settings_after_start_see_climate_running(self, clock):
+        api, server = make_api(dashboard(status={"isActive": False}), schedule=False)
+        run(api, api.remote_climate_start(VIN))
+        with pytest.raises(ValueError, match="climate settings"):
+            api.set_climate_settings(VIN, duration=10)
+
     def test_failed_command_changes_nothing(self, clock):
         dash = dashboard(status={"isActive": False})
         api, server = make_api(dash)

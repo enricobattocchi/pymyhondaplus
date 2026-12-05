@@ -153,7 +153,7 @@ def _make_climate_api(ui_config=None, dashboard=None, **cap_overrides):
         api.tokens.vehicles[0].ui_config = ui_config
     api._remote_command = MagicMock(return_value="cmd-1")
     api.get_vehicles = MagicMock(return_value=list(api.tokens.vehicles))
-    api.get_dashboard_cached = MagicMock(return_value=dashboard or {"evStatus": {}})
+    api._fetch_dashboard_cached = MagicMock(return_value=dashboard or {"evStatus": {}})
     return api
 
 
@@ -191,7 +191,7 @@ class TestRemoteClimateStartTemperature:
     def test_unknown_vehicle_offers_only_zero(self):
         api = _make_api_without_vehicles()
         api._remote_command = MagicMock(return_value="cmd-1")
-        api.get_dashboard_cached = MagicMock(return_value={})
+        api._fetch_dashboard_cached = MagicMock(return_value={})
         with pytest.raises(ValueError, match="temperature must be"):
             api.remote_climate_start("VIN123", temperature=21.5)
         api._remote_command.assert_not_called()
@@ -293,7 +293,7 @@ class TestStoredVehicleWithoutClimateRange:
 
     def test_no_reread_when_the_dashboard_reports_a_temperature(self):
         api = self._make_api()
-        api.get_dashboard_cached.return_value = {"evStatus": {"acTempCelsiusVal": 21.5}}
+        api._fetch_dashboard_cached.return_value = {"evStatus": {"acTempCelsiusVal": 21.5}}
         api.remote_climate_start("VIN123")
         api.get_vehicles.assert_not_called()
 

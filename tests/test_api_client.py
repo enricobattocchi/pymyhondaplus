@@ -130,7 +130,7 @@ class TestPutMethods:
     def test_set_climate_schedule_payload(self):
         api = _make_api()
         self._setup_put(api)
-        api.get_dashboard_cached = MagicMock(return_value={})
+        api._fetch_dashboard_cached = MagicMock(return_value={})
 
         rules = [{"days": "mon,fri", "start_time": "07:00"}]
         result = api.set_climate_schedule("VIN123", rules)

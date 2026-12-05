@@ -747,10 +747,9 @@ def _handle_climate_schedule_set_command(api: HondaAPI, vin: str, args: argparse
 def _handle_climate_schedule_clear_command(api: HondaAPI, vin: str, args: argparse.Namespace, vehicle_info: dict | None) -> int:
     """Handle the climate-schedule-clear command: turn every slot off."""
     try:
-        slots = len(api.get_climate_schedule(vin))
         return _wait_unless_unchanged(
             api, args.timeout,
-            api.set_climate_schedule(vin, [{"enabled": False} for _ in range(slots)]),
+            api.set_climate_schedule(vin, []),
             get_translator()("cmd_climate_schedule_clear"),
         )
     except HondaAPIError as exc:

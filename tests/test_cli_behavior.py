@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -426,9 +427,10 @@ def test_climate_schedule_set_changes_only_its_slot(monkeypatch, capsys):
 
 def test_climate_schedule_clear_turns_every_slot_off(monkeypatch, capsys):
     fake_api = _climate_api()
+    fake_api.get_climate_schedule = MagicMock(side_effect=AssertionError("schedule read"))
     rc, _ = _run_climate(monkeypatch, fake_api, "climate-schedule-clear", "--yes")
     assert rc == 0
-    assert fake_api.calls == [("schedule", ("VIN123", [{"enabled": False}] * 7), {})]
+    assert fake_api.calls == [("schedule", ("VIN123", []), {})]
 
 
 def test_climate_schedule_clear_reports_no_change(monkeypatch, capsys):

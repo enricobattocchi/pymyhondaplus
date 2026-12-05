@@ -1380,15 +1380,23 @@ class HondaAPI:
 
     def get_dashboard_cached(self, vin: str, language: str = "it") -> dict:
         """Get the most recently cached dashboard data (fast, no car wake-up)."""
+        data = self._fetch_dashboard_cached(vin, language)
+        # A new read replaces the state set after the last climate command.
+        self._climate_local.pop(vin, None)
+        return data
+
+    def _fetch_dashboard_cached(self, vin: str, language: str = "it") -> dict:
+        """Read the cached dashboard without replacing the state set after a climate command.
+
+        Methods that read the dashboard to check or build a request use this,
+        so they still see that state, as the app does.
+        """
         resp = self._request(
             "GET", f"/tsp/dashboard-latest?vin={vin}&languageCode={language}",
         )
         if resp.status_code != 200:
             raise _response_error(resp)
-        data = resp.json()
-        # A new read replaces the state set after the last climate command.
-        self._climate_local.pop(vin, None)
-        return data
+        return resp.json()
 
     def get_ev_status(self, vin: str, dashboard: dict) -> "EVStatus":
         """Parse a dashboard response for vin, with the app's climate corrections.
@@ -1642,7 +1650,7 @@ class HondaAPI:
         if temperature is not None:
             self._check_climate_temperature(vin, temperature)
 
-        dashboard = self.get_dashboard_cached(vin)
+        dashboard = self._fetch_dashboard_cached(vin)
         running = self.get_ev_status(vin, dashboard).climate_active is True
         if not (
             (caps.remote_climate and not running and not vehicle.ui_config.hide_climate_settings)
@@ -1722,7 +1730,7 @@ class HondaAPI:
             self._check_capability(vin, "specific_temperature")
             self._check_climate_temperature(vin, temperature)
 
-        dashboard = self.get_dashboard_cached(vin)
+        dashboard = self._fetch_dashboard_cached(vin)
         raw_ev = dashboard.get("evStatus")
         ev = raw_ev if isinstance(raw_ev, dict) else {}
         raw_control = dashboard.get("climateControl")
@@ -1775,7 +1783,7 @@ class HondaAPI:
         self._check_capability(vin, "remote_climate")
         if isinstance(minutes, bool) or minutes not in (10, 20):
             raise ValueError("minutes must be 10 or 20")
-        dashboard = self.get_dashboard_cached(vin)
+        dashboard = self._fetch_dashboard_cached(vin)
         status = self.get_ev_status(vin, dashboard)
         if status.climate_active is not True:
             raise ValueError("Climate isn't running")
@@ -1837,7 +1845,7 @@ class HondaAPI:
             - start_time: "HH:MM"
             - end_time: "HH:MM"
         """
-        dashboard = self.get_dashboard(vin, fresh=fresh)
+        dashboard = self.get_dashboard(vin, fresh=True) if fresh else self._fetch_dashboard_cached(vin)
         return parse_charge_schedule(dashboard)
 
     def set_charge_schedule(self, vin: str, rules: list[dict]) -> str:
@@ -1904,7 +1912,7 @@ class HondaAPI:
             - days: list of day abbreviations
             - start_time: "HH:MM"
         """
-        dashboard = self.get_dashboard(vin, fresh=fresh)
+        dashboard = self.get_dashboard(vin, fresh=True) if fresh else self._fetch_dashboard_cached(vin)
         return parse_climate_schedule(dashboard)
 
     def set_climate_schedule(self, vin: str, rules: list[dict]) -> str:
@@ -1933,7 +1941,7 @@ class HondaAPI:
                 enabled entry.
         """
         self._check_capability(vin, "climate_schedule")
-        current = parse_climate_schedule(self.get_dashboard_cached(vin))
+        current = parse_climate_schedule(self._fetch_dashboard_cached(vin))
         if len(rules) > len(current):
             raise ValueError(f"At most {len(current)} climate schedule entries")
         if not rules:
